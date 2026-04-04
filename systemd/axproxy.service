@@ -1,0 +1,12 @@
+[Unit]
+Description=AxProxy Linux Service
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/axproxy start --foreground
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

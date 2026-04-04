@@ -1,0 +1,65 @@
+#include "axproxy/config_store.hpp"
+#include "axproxy/paths.hpp"
+
+#include <filesystem>
+#include <fstream>
+
+namespace axproxy {
+
+bool ConfigStore::load() {
+    values_.clear();
+    ensure_runtime_dirs();
+
+    std::ifstream in(runtime_config_path());
+    if (!in.is_open()) {
+        return true;
+    }
+
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty() || line[0] == '#') {
+            continue;
+        }
+        auto idx = line.find('=');
+        if (idx == std::string::npos) {
+            continue;
+        }
+        auto key = line.substr(0, idx);
+        auto value = line.substr(idx + 1);
+        values_[key] = value;
+    }
+
+    return true;
+}
+
+bool ConfigStore::save() const {
+    ensure_runtime_dirs();
+    std::ofstream out(runtime_config_path(), std::ios::trunc);
+    if (!out.is_open()) {
+        return false;
+    }
+
+    for (const auto& [k, v] : values_) {
+        out << k << "=" << v << "\n";
+    }
+
+    return true;
+}
+
+void ConfigStore::set(const std::string& key, const std::string& value) {
+    values_[key] = value;
+}
+
+std::string ConfigStore::get(const std::string& key, const std::string& fallback) const {
+    auto it = values_.find(key);
+    if (it == values_.end()) {
+        return fallback;
+    }
+    return it->second;
+}
+
+std::unordered_map<std::string, std::string> ConfigStore::all() const {
+    return values_;
+}
+
+} // namespace axproxy

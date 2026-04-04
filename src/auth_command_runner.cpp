@@ -1,0 +1,173 @@
+#include "axproxy/auth_command_runner.hpp"
+
+#include <fcntl.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <chrono>
+#include <cstring>
+#include <optional>
+#include <regex>
+#include <thread>
+
+namespace axproxy {
+
+std::optional<AuthCommandRequest> AuthCommandRunner::parse(const std::string& provider, const std::optional<std::string>& email) {
+    if (provider == "claude") return AuthCommandRequest{AuthCommandType::Claude, std::nullopt};
+    if (provider == "codex") return AuthCommandRequest{AuthCommandType::Codex, std::nullopt};
+    if (provider == "github-copilot" || provider == "copilot") return AuthCommandRequest{AuthCommandType::Copilot, std::nullopt};
+    if (provider == "gemini" || provider == "gemini-cli") return AuthCommandRequest{AuthCommandType::Gemini, std::nullopt};
+    if (provider == "qwen") return AuthCommandRequest{AuthCommandType::Qwen, email};
+    if (provider == "antigravity") return AuthCommandRequest{AuthCommandType::Antigravity, std::nullopt};
+    return std::nullopt;
+}
+
+std::vector<std::string> AuthCommandRunner::build_arguments(const std::string& config_path, const AuthCommandRequest& request) {
+    std::vector<std::string> args = {"--config", config_path};
+    switch (request.type) {
+        case AuthCommandType::Claude:
+            args.push_back("-claude-login");
+            break;
+        case AuthCommandType::Codex:
+            args.push_back("-codex-login");
+            break;
+        case AuthCommandType::Copilot:
+            args.push_back("-github-copilot-login");
+            break;
+        case AuthCommandType::Gemini:
+            args.push_back("-login");
+            break;
+        case AuthCommandType::Qwen:
+            args.push_back("-qwen-login");
+            break;
+        case AuthCommandType::Antigravity:
+            args.push_back("-antigravity-login");
+            break;
+    }
+    return args;
+}
+
+std::optional<std::string> AuthCommandRunner::extract_copilot_device_code(const std::string& output) {
+    static const std::regex pattern("(?:enter\\s+the\\s+code:\\s*)([A-Z0-9-]{4,})", std::regex::icase);
+    std::smatch match;
+    if (std::regex_search(output, match, pattern) && match.size() > 1) {
+        return match[1].str();
+    }
+    return std::nullopt;
+}
+
+int AuthCommandRunner::run(const std::string& executable, const std::string& config_path, const AuthCommandRequest& request, std::string& message) {
+    int stdin_pipe[2];
+    int stdout_pipe[2];
+    int stderr_pipe[2];
+    if (pipe(stdin_pipe) != 0 || pipe(stdout_pipe) != 0 || pipe(stderr_pipe) != 0) {
+        message = "failed to create auth pipes";
+        return 1;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(stdin_pipe[0]); close(stdin_pipe[1]);
+        close(stdout_pipe[0]); close(stdout_pipe[1]);
+        close(stderr_pipe[0]); close(stderr_pipe[1]);
+        message = "failed to fork auth process";
+        return 1;
+    }
+
+    if (pid == 0) {
+        setsid();
+        dup2(stdin_pipe[0], STDIN_FILENO);
+        dup2(stdout_pipe[1], STDOUT_FILENO);
+        dup2(stderr_pipe[1], STDERR_FILENO);
+
+        close(stdin_pipe[0]); close(stdin_pipe[1]);
+        close(stdout_pipe[0]); close(stdout_pipe[1]);
+        close(stderr_pipe[0]); close(stderr_pipe[1]);
+
+        auto args = build_arguments(config_path, request);
+        std::vector<char*> argv;
+        argv.reserve(args.size() + 2);
+        argv.push_back(const_cast<char*>(executable.c_str()));
+        for (auto& arg : args) {
+            argv.push_back(const_cast<char*>(arg.c_str()));
+        }
+        argv.push_back(nullptr);
+
+        execvp(executable.c_str(), argv.data());
+        _exit(127);
+    }
+
+    close(stdin_pipe[0]);
+    close(stdout_pipe[1]);
+    close(stderr_pipe[1]);
+
+    if (request.type == AuthCommandType::Gemini || request.type == AuthCommandType::Codex) {
+        std::this_thread::sleep_for(std::chrono::seconds(request.type == AuthCommandType::Gemini ? 3 : 12));
+        const char nl = '\n';
+        write(stdin_pipe[1], &nl, 1);
+    }
+
+    if (request.type == AuthCommandType::Qwen && request.qwen_email.has_value()) {
+        std::this_thread::sleep_for(std::chrono::seconds(10));
+        auto line = *request.qwen_email + "\n";
+        write(stdin_pipe[1], line.data(), line.size());
+    }
+
+    close(stdin_pipe[1]);
+
+    std::string capture;
+    auto read_pipe_nonblocking = [&](int fd) {
+        char buf[4096];
+        ssize_t n = 0;
+        while ((n = read(fd, buf, sizeof(buf))) > 0) {
+            capture.append(buf, static_cast<size_t>(n));
+        }
+    };
+
+    int flags_out = fcntl(stdout_pipe[0], F_GETFL, 0);
+    int flags_err = fcntl(stderr_pipe[0], F_GETFL, 0);
+    if (flags_out >= 0) fcntl(stdout_pipe[0], F_SETFL, flags_out | O_NONBLOCK);
+    if (flags_err >= 0) fcntl(stderr_pipe[0], F_SETFL, flags_err | O_NONBLOCK);
+
+    std::this_thread::sleep_for(std::chrono::seconds(request.type == AuthCommandType::Copilot ? 2 : 1));
+    read_pipe_nonblocking(stdout_pipe[0]);
+    read_pipe_nonblocking(stderr_pipe[0]);
+
+    int status = 0;
+    pid_t wait_result = waitpid(pid, &status, WNOHANG);
+
+    read_pipe_nonblocking(stdout_pipe[0]);
+    read_pipe_nonblocking(stderr_pipe[0]);
+
+    close(stdout_pipe[0]);
+    close(stderr_pipe[0]);
+
+    if (wait_result == 0) {
+        if (request.type == AuthCommandType::Copilot) {
+            if (auto code = extract_copilot_device_code(capture); code.has_value()) {
+                message = "Browser opened for GitHub authentication. Device code: " + *code;
+            } else {
+                message = "Browser opened for GitHub authentication. Check terminal output for device code.";
+            }
+            return 0;
+        }
+        message = "Browser authentication started. Complete login in your browser.";
+        return 0;
+    }
+
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+        message = "Authentication process completed.";
+        return 0;
+    }
+
+    if (capture.find("Opening browser") != std::string::npos || capture.find("Attempting to open URL") != std::string::npos) {
+        message = "Browser authentication started. Complete login in your browser.";
+        return 0;
+    }
+
+    message = capture.empty() ? "Authentication process failed early." : capture;
+    return 1;
+}
+
+} // namespace axproxy

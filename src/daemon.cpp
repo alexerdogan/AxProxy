@@ -1,0 +1,331 @@
+#include "axproxy/daemon.hpp"
+#include "axproxy/auth_store.hpp"
+#include "axproxy/config_composer.hpp"
+#include "axproxy/config_store.hpp"
+#include "axproxy/http_proxy_server.hpp"
+#include "axproxy/paths.hpp"
+#include "axproxy/process_manager.hpp"
+#include "axproxy/provider_catalog.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <csignal>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <optional>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unistd.h>
+
+namespace axproxy {
+
+namespace {
+Daemon* g_daemon = nullptr;
+
+void signal_handler(int signal) {
+    if (g_daemon) {
+        g_daemon->handle_signal(signal);
+    }
+}
+} // namespace
+
+int Daemon::run_foreground() {
+    ensure_runtime_dirs();
+    g_daemon = this;
+    std::signal(SIGINT, signal_handler);
+    std::signal(SIGTERM, signal_handler);
+
+    write_pid();
+    std::ofstream log(log_file_path(), std::ios::app);
+    log << "axproxy daemon started\n";
+
+    ProcessManager pm;
+    pid_t backend_pid = -1;
+    std::string applied_fingerprint;
+
+    std::shared_ptr<HttpProxyServer> active_proxy;
+    std::atomic<bool> proxy_cycle_running{false};
+    std::thread proxy_thread;
+
+    auto stop_cycle = [&]() {
+        if (proxy_cycle_running.exchange(false) && proxy_thread.joinable()) {
+            proxy_thread.join();
+        } else if (proxy_thread.joinable()) {
+            proxy_thread.join();
+        }
+
+        if (backend_pid > 0 && pm.is_running(backend_pid)) {
+            pm.terminate(backend_pid);
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        }
+        backend_pid = -1;
+        active_proxy.reset();
+    };
+
+    while (running_.load()) {
+        ConfigStore config;
+        config.load();
+
+        const int listen_port = load_port(config, "proxy.port", 8317);
+        const int backend_port = load_port(config, "backend.port", 8318);
+        const bool vercel_enabled = load_bool(config, "vercel.enabled", false);
+        const std::string vercel_api_key = load_string(config, "vercel.api_key", "");
+
+        AuthStore auth_store;
+        auth_store.load();
+
+        const std::vector<std::string> disabled_oauth_keys = split_csv(load_string(config, "provider.disabled_oauth", ""));
+        const std::vector<std::string> disabled_custom_provider_ids = split_csv(load_string(config, "provider.disabled_custom", ""));
+
+        const std::string configured_base_config = load_string(config, "config.base", "");
+        const std::string base_config = configured_base_config.empty() ? base_config_path().string() : configured_base_config;
+
+        const std::string configured_user_config = load_string(config, "config.user", "");
+        std::optional<std::string> user_config_path;
+        if (!configured_user_config.empty()) {
+            user_config_path = configured_user_config;
+        } else {
+            const auto default_user = (config_dir() / "config.yaml").string();
+            if (std::filesystem::exists(default_user)) {
+                user_config_path = default_user;
+            }
+        }
+
+        const auto zai_api_keys = load_zai_api_keys(auth_store);
+        const auto custom_provider_auth_records = load_custom_provider_auth_records(auth_store);
+
+        const auto compose_result = ConfigComposer::compose_runtime_config(
+            base_config,
+            user_config_path,
+            to_sorted_vector(ProviderCatalog::reserved_custom_provider_keys()),
+            disabled_oauth_keys,
+            disabled_custom_provider_ids,
+            zai_api_keys,
+            custom_provider_auth_records,
+            true,
+            ProviderCatalog::managed_zai_provider_name,
+            merged_config_path().string()
+        );
+
+        if (!compose_result.ok) {
+            log << "failed to compose merged config: " << compose_result.error << "\n";
+            stop_cycle();
+            remove_pid();
+            return 1;
+        }
+
+        const std::string backend_executable = load_string(config, "backend.executable", "");
+        const std::vector<std::string> backend_args = split_args(load_string(config, "backend.args", ""));
+
+        std::string auth_fingerprint;
+        for (const auto& account : auth_store.list()) {
+            auth_fingerprint += account.provider + ":" + account.label + ":" + account.token + ":" + (account.is_disabled ? "1" : "0") + ";";
+        }
+
+        const std::string fingerprint =
+            std::to_string(listen_port) + "|" + std::to_string(backend_port) + "|" +
+            (vercel_enabled ? "1" : "0") + "|" + vercel_api_key + "|" +
+            compose_result.active_config_path + "|" + backend_executable + "|" + join_args_for_log(backend_args) + "|" + auth_fingerprint;
+
+        const bool backend_dead = backend_pid > 0 && !pm.is_running(backend_pid);
+        if (backend_dead) {
+            log << "backend died; restarting cycle\n";
+            applied_fingerprint.clear();
+        }
+
+        if (fingerprint != applied_fingerprint) {
+            stop_cycle();
+
+            if (!backend_executable.empty()) {
+                LaunchSpec spec{backend_executable, backend_args};
+                backend_pid = pm.launch(spec);
+                if (backend_pid <= 0) {
+                    log << "failed to launch backend executable: " << backend_executable << "\n";
+                    remove_pid();
+                    return 1;
+                }
+
+                log << "launched backend pid=" << backend_pid << " cmd=" << backend_executable;
+                if (!backend_args.empty()) {
+                    log << " " << join_args_for_log(backend_args);
+                }
+                log << "\n";
+
+                if (!wait_for_backend_ready(backend_pid, 2000)) {
+                    log << "backend process exited before proxy startup\n";
+                    pm.terminate(backend_pid);
+                    remove_pid();
+                    return 1;
+                }
+            } else {
+                log << "backend.executable not configured; expecting external backend on port " << backend_port << "\n";
+            }
+
+            log << "active config: " << compose_result.active_config_path << "\n";
+            log << "proxy listening on 127.0.0.1:" << listen_port << " forwarding to 127.0.0.1:" << backend_port << "\n";
+
+            VercelGatewayConfig vercel_config{vercel_enabled, vercel_api_key};
+            active_proxy = std::make_shared<HttpProxyServer>(static_cast<uint16_t>(listen_port), static_cast<uint16_t>(backend_port), vercel_config);
+            proxy_cycle_running.store(true);
+            auto proxy_ref = active_proxy;
+            proxy_thread = std::thread([proxy_ref, &proxy_cycle_running]() {
+                proxy_ref->run(proxy_cycle_running);
+            });
+
+            applied_fingerprint = fingerprint;
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    }
+
+    stop_cycle();
+    log << "axproxy daemon stopped\n";
+    remove_pid();
+    return 0;
+}
+
+void Daemon::write_pid() const {
+    std::ofstream out(pid_file_path(), std::ios::trunc);
+    out << ::getpid() << "\n";
+}
+
+void Daemon::remove_pid() const {
+    std::error_code ec;
+    std::filesystem::remove(pid_file_path(), ec);
+}
+
+int Daemon::load_port(ConfigStore& config, const char* key, int fallback) const {
+    const auto value = config.get(key, "");
+    if (value.empty()) {
+        return fallback;
+    }
+
+    try {
+        const int parsed = std::stoi(value);
+        if (parsed > 0 && parsed <= 65535) {
+            return parsed;
+        }
+    } catch (...) {
+    }
+
+    return fallback;
+}
+
+std::string Daemon::load_string(ConfigStore& config, const char* key, const std::string& fallback) const {
+    return config.get(key, fallback);
+}
+
+bool Daemon::load_bool(ConfigStore& config, const char* key, bool fallback) const {
+    const auto raw = config.get(key, fallback ? "true" : "false");
+    std::string v = raw;
+    std::transform(v.begin(), v.end(), v.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return v == "1" || v == "true" || v == "yes" || v == "on";
+}
+
+std::vector<std::string> Daemon::split_args(const std::string& raw) const {
+    std::istringstream ss(raw);
+    std::vector<std::string> out;
+    std::string token;
+    while (ss >> token) {
+        out.push_back(token);
+    }
+    return out;
+}
+
+std::vector<std::string> Daemon::split_csv(const std::string& raw) const {
+    std::vector<std::string> out;
+    std::string item;
+    std::stringstream ss(raw);
+
+    while (std::getline(ss, item, ',')) {
+        auto t = item;
+        while (!t.empty() && std::isspace(static_cast<unsigned char>(t.front()))) {
+            t.erase(t.begin());
+        }
+        while (!t.empty() && std::isspace(static_cast<unsigned char>(t.back()))) {
+            t.pop_back();
+        }
+        if (!t.empty()) {
+            out.push_back(t);
+        }
+    }
+
+    return out;
+}
+
+std::string Daemon::join_args_for_log(const std::vector<std::string>& args) const {
+    std::ostringstream out;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (i > 0) {
+            out << ' ';
+        }
+        out << args[i];
+    }
+    return out.str();
+}
+
+std::vector<ConfigProviderAuthRecord> Daemon::load_custom_provider_auth_records(AuthStore& auth_store) const {
+    std::vector<ConfigProviderAuthRecord> out;
+    const auto reserved = ProviderCatalog::reserved_custom_provider_keys();
+
+    for (const auto& account : auth_store.list()) {
+        if (account.provider.empty() || account.token.empty()) {
+            continue;
+        }
+        if (account.provider == ProviderCatalog::managed_zai_provider_name) {
+            continue;
+        }
+        if (reserved.count(account.provider) > 0) {
+            continue;
+        }
+
+        out.push_back(ConfigProviderAuthRecord{
+            account.provider,
+            account.token,
+            account.is_disabled,
+        });
+    }
+
+    return out;
+}
+
+std::vector<std::string> Daemon::load_zai_api_keys(AuthStore& auth_store) const {
+    std::vector<std::string> out;
+    for (const auto& account : auth_store.list()) {
+        if (account.provider != ProviderCatalog::managed_zai_provider_name) {
+            continue;
+        }
+        if (!account.token.empty()) {
+            out.push_back(account.token);
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> Daemon::to_sorted_vector(const std::unordered_set<std::string>& values) const {
+    std::vector<std::string> out(values.begin(), values.end());
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+bool Daemon::wait_for_backend_ready(pid_t pid, int timeout_ms) const {
+    constexpr int poll_ms = 50;
+    int elapsed = 0;
+    while (elapsed < timeout_ms) {
+        ProcessManager pm;
+        if (!pm.is_running(pid)) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
+        elapsed += poll_ms;
+    }
+    return true;
+}
+
+void Daemon::handle_signal(int) {
+    running_.store(false);
+}
+
+} // namespace axproxy
