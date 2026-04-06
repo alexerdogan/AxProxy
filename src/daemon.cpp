@@ -1,5 +1,6 @@
 #include "axproxy/daemon.hpp"
 #include "axproxy/auth_store.hpp"
+#include "axproxy/backend_probe.hpp"
 #include "axproxy/config_composer.hpp"
 #include "axproxy/config_store.hpp"
 #include "axproxy/http_proxy_server.hpp"
@@ -14,6 +15,7 @@
 #include <fstream>
 #include <memory>
 #include <optional>
+#include <random>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -23,6 +25,20 @@ namespace axproxy {
 
 namespace {
 Daemon* g_daemon = nullptr;
+
+std::string generate_local_api_key() {
+    static constexpr char alphabet[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    std::random_device rd;
+    std::mt19937 gen(rd());
+    std::uniform_int_distribution<size_t> dist(0, sizeof(alphabet) - 2);
+
+    std::string key = "axp_";
+    key.reserve(36);
+    for (int i = 0; i < 32; ++i) {
+        key.push_back(alphabet[dist(gen)]);
+    }
+    return key;
+}
 
 void signal_handler(int signal) {
     if (g_daemon) {
@@ -72,6 +88,7 @@ int Daemon::run_foreground() {
         const int backend_port = load_port(config, "backend.port", 8318);
         const bool vercel_enabled = load_bool(config, "vercel.enabled", false);
         const std::string vercel_api_key = load_string(config, "vercel.api_key", "");
+        const auto probe_config = load_probe_config(config);
 
         AuthStore auth_store;
         auth_store.load();
@@ -93,6 +110,18 @@ int Daemon::run_foreground() {
             }
         }
 
+        auto local_client_api_key = load_string(config, "proxy.local_api_key", "");
+        if (local_client_api_key.empty()) {
+            local_client_api_key = generate_local_api_key();
+            config.set("proxy.local_api_key", local_client_api_key);
+            if (!config.save()) {
+                log << "warning: failed to persist proxy.local_api_key to runtime config\n";
+            } else {
+                log << "generated local client API key in runtime config\n";
+            }
+        }
+        const std::vector<std::string> local_client_api_keys = {local_client_api_key};
+
         const auto zai_api_keys = load_zai_api_keys(auth_store);
         const auto custom_provider_auth_records = load_custom_provider_auth_records(auth_store);
 
@@ -102,10 +131,12 @@ int Daemon::run_foreground() {
             to_sorted_vector(ProviderCatalog::reserved_custom_provider_keys()),
             disabled_oauth_keys,
             disabled_custom_provider_ids,
+            local_client_api_keys,
             zai_api_keys,
             custom_provider_auth_records,
             true,
             ProviderCatalog::managed_zai_provider_name,
+            backend_port,
             merged_config_path().string()
         );
 
@@ -116,8 +147,33 @@ int Daemon::run_foreground() {
             return 1;
         }
 
-        const std::string backend_executable = load_string(config, "backend.executable", "");
-        const std::vector<std::string> backend_args = split_args(load_string(config, "backend.args", ""));
+        std::string backend_executable = load_string(config, "backend.executable", "");
+        if (backend_executable.empty()) {
+            const auto provisioned = provisioned_backend_path();
+            const auto bundled = bundled_backend_path();
+            if (std::filesystem::exists(provisioned)) {
+                backend_executable = provisioned.string();
+            } else if (std::filesystem::exists(bundled)) {
+                backend_executable = bundled.string();
+                log << "using deprecated bundled fallback backend: " << bundled.string() << "\n";
+            }
+        }
+        std::vector<std::string> backend_args = split_args(load_string(config, "backend.args", ""));
+
+        bool has_explicit_config = false;
+        for (size_t i = 0; i < backend_args.size(); ++i) {
+            if (backend_args[i] == "--config" || backend_args[i] == "-config") {
+                has_explicit_config = true;
+            }
+            if (backend_args[i].rfind("--config=", 0) == 0 || backend_args[i].rfind("-config=", 0) == 0) {
+                has_explicit_config = true;
+            }
+        }
+
+        if (!has_explicit_config) {
+            backend_args.push_back("--config");
+            backend_args.push_back(compose_result.active_config_path);
+        }
 
         std::string auth_fingerprint;
         for (const auto& account : auth_store.list()) {
@@ -127,7 +183,10 @@ int Daemon::run_foreground() {
         const std::string fingerprint =
             std::to_string(listen_port) + "|" + std::to_string(backend_port) + "|" +
             (vercel_enabled ? "1" : "0") + "|" + vercel_api_key + "|" +
-            compose_result.active_config_path + "|" + backend_executable + "|" + join_args_for_log(backend_args) + "|" + auth_fingerprint;
+            compose_result.active_config_path + "|" + backend_executable + "|" + join_args_for_log(backend_args) + "|" +
+            probe_config.health_path + "|" + std::to_string(probe_config.timeout_ms) + "|" +
+            (probe_config.require_version ? "1" : "0") + "|" + probe_config.version_header + "|" +
+            auth_fingerprint;
 
         const bool backend_dead = backend_pid > 0 && !pm.is_running(backend_pid);
         if (backend_dead) {
@@ -153,8 +212,8 @@ int Daemon::run_foreground() {
                 }
                 log << "\n";
 
-                if (!wait_for_backend_ready(backend_pid, 2000)) {
-                    log << "backend process exited before proxy startup\n";
+                if (!wait_for_backend_ready(backend_pid, static_cast<uint16_t>(backend_port), probe_config, 4000, log)) {
+                    log << "backend failed readiness probe before proxy startup\n";
                     pm.terminate(backend_pid);
                     remove_pid();
                     return 1;
@@ -215,6 +274,32 @@ int Daemon::load_port(ConfigStore& config, const char* key, int fallback) const 
 
 std::string Daemon::load_string(ConfigStore& config, const char* key, const std::string& fallback) const {
     return config.get(key, fallback);
+}
+
+BackendProbeConfig Daemon::load_probe_config(ConfigStore& config) const {
+    BackendProbeConfig probe;
+
+    probe.health_path = load_string(config, "backend.health.path", "/healthz");
+    if (probe.health_path.empty()) {
+        probe.health_path = "/healthz";
+    }
+
+    try {
+        probe.timeout_ms = std::stoi(load_string(config, "backend.health.timeout_ms", "1500"));
+    } catch (...) {
+        probe.timeout_ms = 1500;
+    }
+    if (probe.timeout_ms <= 0) {
+        probe.timeout_ms = 1500;
+    }
+
+    probe.require_version = load_bool(config, "backend.health.require_version", false);
+    probe.version_header = load_string(config, "backend.health.version_header", "x-cpa-version");
+    if (probe.version_header.empty()) {
+        probe.version_header = "x-cpa-version";
+    }
+
+    return probe;
 }
 
 bool Daemon::load_bool(ConfigStore& config, const char* key, bool fallback) const {
@@ -310,18 +395,43 @@ std::vector<std::string> Daemon::to_sorted_vector(const std::unordered_set<std::
     return out;
 }
 
-bool Daemon::wait_for_backend_ready(pid_t pid, int timeout_ms) const {
-    constexpr int poll_ms = 50;
+bool Daemon::wait_for_backend_ready(pid_t pid, uint16_t backend_port, const BackendProbeConfig& probe_config, int timeout_ms, std::ostream& log) const {
+    constexpr int poll_ms = 100;
     int elapsed = 0;
+    bool observed_health = false;
+
     while (elapsed < timeout_ms) {
         ProcessManager pm;
         if (!pm.is_running(pid)) {
+            log << "backend exited during readiness wait\n";
             return false;
         }
+
+        const auto probe = BackendProbe::probe_localhost(backend_port, probe_config);
+        if (probe.ok) {
+            observed_health = true;
+            if (!probe.version.empty()) {
+                log << "backend ready on 127.0.0.1:" << backend_port << " version=" << probe.version << "\n";
+            } else {
+                log << "backend ready on 127.0.0.1:" << backend_port << "\n";
+            }
+            return true;
+        }
+
         std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
         elapsed += poll_ms;
     }
-    return true;
+
+    if (!observed_health) {
+        const auto final_probe = BackendProbe::probe_localhost(backend_port, probe_config);
+        if (!final_probe.error.empty()) {
+            log << "backend probe failed: " << final_probe.error << "\n";
+        } else {
+            log << "backend probe failed: status=" << final_probe.status_code << "\n";
+        }
+    }
+
+    return false;
 }
 
 void Daemon::handle_signal(int) {

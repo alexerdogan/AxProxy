@@ -32,6 +32,18 @@ int main() {
         return 1;
     }
 
+    auto code2 = AuthCommandRunner::extract_copilot_device_code("Device code: WXYZ-1234\n");
+    if (!code2.has_value() || *code2 != "WXYZ-1234") {
+        std::cerr << "copilot device-code extraction variant failed\n";
+        return 1;
+    }
+
+    auto code3 = AuthCommandRunner::extract_copilot_device_code("AXPROXY_DEVICE_CODE: ZXCV-9999\n");
+    if (!code3.has_value() || *code3 != "ZXCV-9999") {
+        std::cerr << "copilot marker extraction failed\n";
+        return 1;
+    }
+
     auto no_code = AuthCommandRunner::extract_copilot_device_code("no device code here\n");
     if (no_code.has_value()) {
         std::cerr << "unexpected code extraction\n";

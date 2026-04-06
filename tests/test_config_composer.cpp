@@ -37,6 +37,7 @@ int main() {
     std::vector<std::string> reserved = {"claude", "codex", "gemini", "github-copilot", "antigravity", "qwen", "zai"};
     std::vector<std::string> disabled_oauth = {"codex"};
     std::vector<std::string> disabled_custom = {"custom2"};
+    std::vector<std::string> local_client_keys = {"local-key-1"};
     std::vector<std::string> zai_keys = {"zai-key-1"};
     std::vector<axproxy::ConfigProviderAuthRecord> auth_records = {
         {"custom1", "auth1", false},
@@ -51,10 +52,12 @@ int main() {
         reserved,
         disabled_oauth,
         disabled_custom,
+        local_client_keys,
         zai_keys,
         auth_records,
         true,
         "zai",
+        8318,
         merged.string()
     );
 
@@ -83,10 +86,12 @@ int main() {
         reserved,
         disabled_oauth,
         disabled_custom,
+        local_client_keys,
         zai_keys,
         auth_records,
         true,
         "zai",
+        8318,
         merged.string()
     );
 
@@ -102,6 +107,16 @@ int main() {
 
     if (content.find("name: custom1") == std::string::npos || content.find("api-key-entries") == std::string::npos) {
         std::cerr << "custom provider merged output missing\n";
+        return 1;
+    }
+
+    if (content.find("api-keys:\n  - local-key-1") == std::string::npos) {
+        std::cerr << "local api key injection missing\n";
+        return 1;
+    }
+
+    if (content.find("port: 8318") == std::string::npos) {
+        std::cerr << "backend port injection missing\n";
         return 1;
     }
 

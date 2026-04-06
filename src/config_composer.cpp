@@ -69,6 +69,7 @@ bool parse_yaml_like_to_json(const std::string& path, nlohmann::json& out, std::
     out = nlohmann::json::object();
     std::string line;
 
+    bool in_api_keys = false;
     bool in_oauth_excluded = false;
     bool in_openai_compat = false;
     nlohmann::json openai_compat = nlohmann::json::array();
@@ -79,7 +80,16 @@ bool parse_yaml_like_to_json(const std::string& path, nlohmann::json& out, std::
         const auto t = trim(line);
         if (t.empty() || t[0] == '#') continue;
 
+        if (t == "api-keys:") {
+            in_api_keys = true;
+            in_oauth_excluded = false;
+            in_openai_compat = false;
+            out["api-keys"] = nlohmann::json::array();
+            continue;
+        }
+
         if (t == "oauth-excluded-models:") {
+            in_api_keys = false;
             in_oauth_excluded = true;
             in_openai_compat = false;
             out["oauth-excluded-models"] = nlohmann::json::object();
@@ -87,10 +97,29 @@ bool parse_yaml_like_to_json(const std::string& path, nlohmann::json& out, std::
         }
 
         if (t == "openai-compatibility:") {
+            in_api_keys = false;
             in_openai_compat = true;
             in_oauth_excluded = false;
             current_provider = nullptr;
             continue;
+        }
+
+        if (in_api_keys) {
+            if (line.rfind("  ", 0) != 0) {
+                in_api_keys = false;
+            } else {
+                const auto item = trim(line);
+                if (starts_with(item, "- ")) {
+                    auto value = trim(item.substr(2));
+                    if ((starts_with(value, "\"") && ends_with(value, "\"")) || (starts_with(value, "'") && ends_with(value, "'"))) {
+                        value = value.substr(1, value.size() - 2);
+                    }
+                    if (!value.empty()) {
+                        out["api-keys"].push_back(value);
+                    }
+                    continue;
+                }
+            }
         }
 
         if (in_oauth_excluded) {
@@ -151,7 +180,7 @@ bool parse_yaml_like_to_json(const std::string& path, nlohmann::json& out, std::
             }
         }
 
-        if (in_oauth_excluded || in_openai_compat) {
+        if (in_api_keys || in_oauth_excluded || in_openai_compat) {
             continue;
         }
 
@@ -191,6 +220,18 @@ std::string scalar_to_yaml(const nlohmann::json& value) {
 std::string to_yaml_like(const nlohmann::json& root) {
     std::string out;
 
+    auto append_string_array = [&](const std::string& key) {
+        if (!root.contains(key) || !root[key].is_array()) {
+            return;
+        }
+        out += key + ":\n";
+        for (const auto& entry : root[key]) {
+            if (entry.is_string()) {
+                out += "  - " + entry.get<std::string>() + "\n";
+            }
+        }
+    };
+
     auto append_simple_keys = [&](const nlohmann::json& src) {
         for (auto it = src.begin(); it != src.end(); ++it) {
             if (it.key() == "oauth-excluded-models" || it.key() == "openai-compatibility") {
@@ -203,6 +244,7 @@ std::string to_yaml_like(const nlohmann::json& root) {
     };
 
     append_simple_keys(root);
+    append_string_array("api-keys");
 
     if (root.contains("oauth-excluded-models") && root["oauth-excluded-models"].is_object()) {
         out += "oauth-excluded-models:\n";
@@ -270,10 +312,12 @@ ComposeConfigResult ConfigComposer::compose_runtime_config(
     const std::vector<std::string>& reserved_provider_ids,
     const std::vector<std::string>& disabled_oauth_provider_keys,
     const std::vector<std::string>& disabled_custom_provider_ids,
+    const std::vector<std::string>& local_client_api_keys,
     const std::vector<std::string>& zai_api_keys,
     const std::vector<ConfigProviderAuthRecord>& custom_provider_auth_records,
     bool include_managed_zai_provider,
     const std::string& managed_zai_provider_name,
+    int backend_port,
     const std::string& output_path
 ) {
     ComposeConfigResult result;
@@ -385,6 +429,50 @@ ComposeConfigResult ConfigComposer::compose_runtime_config(
         }
     }
 
+    bool normalized_defaults = false;
+
+    if (!root.contains("auth-dir") || !root["auth-dir"].is_string() || trim(root["auth-dir"].get<std::string>()).empty()) {
+        root["auth-dir"] = "~/.cli-proxy-api";
+        normalized_defaults = true;
+    }
+
+    if (!root.contains("port") || !root["port"].is_number_integer() || root["port"].get<int>() != backend_port) {
+        root["port"] = backend_port;
+        normalized_defaults = true;
+    }
+
+    nlohmann::json api_keys = root.value("api-keys", nlohmann::json::array());
+    if (!api_keys.is_array()) {
+        api_keys = nlohmann::json::array();
+    }
+    {
+        std::set<std::string> seen;
+        nlohmann::json merged_api_keys = nlohmann::json::array();
+
+        for (const auto& entry : api_keys) {
+            if (!entry.is_string()) {
+                continue;
+            }
+            const auto key = trim(entry.get<std::string>());
+            if (key.empty() || !seen.insert(key).second) {
+                continue;
+            }
+            merged_api_keys.push_back(key);
+        }
+
+        for (const auto& key_raw : local_client_api_keys) {
+            const auto key = trim(key_raw);
+            if (key.empty() || !seen.insert(key).second) {
+                continue;
+            }
+            merged_api_keys.push_back(key);
+        }
+
+        if (!merged_api_keys.empty()) {
+            root["api-keys"] = merged_api_keys;
+        }
+    }
+
     nlohmann::json oauth_excluded = root.value("oauth-excluded-models", nlohmann::json::object());
     if (!oauth_excluded.is_object()) {
         oauth_excluded = nlohmann::json::object();
@@ -397,8 +485,10 @@ ComposeConfigResult ConfigComposer::compose_runtime_config(
     }
 
     const bool needs_merged_config = has_user_config ||
+        normalized_defaults ||
         !disabled_oauth_provider_keys.empty() ||
         !disabled_custom_provider_ids.empty() ||
+        !local_client_api_keys.empty() ||
         !zai_api_keys.empty() ||
         !custom_provider_auth_records.empty();
 

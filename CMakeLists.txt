@@ -10,6 +10,7 @@ add_library(axproxy_core
     src/config_store.cpp
     src/auth_store.cpp
     src/daemon.cpp
+    src/backend_probe.cpp
     src/model_alias_mapper.cpp
     src/thinking_transformer.cpp
     src/thinking_proxy_logic.cpp
@@ -54,3 +55,20 @@ add_test(NAME test_config_composer_validation COMMAND test_config_composer_valid
 add_executable(test_auth_command_runner tests/test_auth_command_runner.cpp)
 target_link_libraries(test_auth_command_runner PRIVATE axproxy_core)
 add_test(NAME test_auth_command_runner COMMAND test_auth_command_runner)
+
+add_executable(test_backend_probe tests/test_backend_probe.cpp)
+target_link_libraries(test_backend_probe PRIVATE axproxy_core)
+add_test(NAME test_backend_probe COMMAND test_backend_probe)
+
+add_executable(test_all_runner tests/test_all_runner.cpp)
+add_dependencies(test_all_runner
+    test_config_store
+    test_auth_store
+    test_thinking_proxy_logic
+    test_config_composer
+    test_config_composer_validation
+    test_auth_command_runner
+    test_backend_probe
+)
+add_test(NAME test_all_runner COMMAND test_all_runner)
+set_tests_properties(test_all_runner PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR})

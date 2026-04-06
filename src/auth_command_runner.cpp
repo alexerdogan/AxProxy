@@ -7,6 +7,7 @@
 
 #include <chrono>
 #include <cstring>
+#include <iostream>
 #include <optional>
 #include <regex>
 #include <thread>
@@ -49,7 +50,13 @@ std::vector<std::string> AuthCommandRunner::build_arguments(const std::string& c
 }
 
 std::optional<std::string> AuthCommandRunner::extract_copilot_device_code(const std::string& output) {
-    static const std::regex pattern("(?:enter\\s+the\\s+code:\\s*)([A-Z0-9-]{4,})", std::regex::icase);
+    {
+        static const std::regex marker("AXPROXY_DEVICE_CODE:\\s*([A-Z0-9-]{4,})", std::regex::icase);
+        std::smatch m;
+        if (std::regex_search(output, m, marker) && m.size() > 1) return m[1].str();
+    }
+
+    static const std::regex pattern("(?:(?:enter\\s+the\\s+code)|(?:device\\s+code)):\\s*([A-Z0-9-]{4,})", std::regex::icase);
     std::smatch match;
     if (std::regex_search(output, match, pattern) && match.size() > 1) {
         return match[1].str();
@@ -117,6 +124,7 @@ int AuthCommandRunner::run(const std::string& executable, const std::string& con
     close(stdin_pipe[1]);
 
     std::string capture;
+    const bool debug_auth = std::getenv("AXPROXY_DEBUG_AUTH") != nullptr;
     auto read_pipe_nonblocking = [&](int fd) {
         char buf[4096];
         ssize_t n = 0;
@@ -130,15 +138,31 @@ int AuthCommandRunner::run(const std::string& executable, const std::string& con
     if (flags_out >= 0) fcntl(stdout_pipe[0], F_SETFL, flags_out | O_NONBLOCK);
     if (flags_err >= 0) fcntl(stderr_pipe[0], F_SETFL, flags_err | O_NONBLOCK);
 
-    std::this_thread::sleep_for(std::chrono::seconds(request.type == AuthCommandType::Copilot ? 2 : 1));
-    read_pipe_nonblocking(stdout_pipe[0]);
-    read_pipe_nonblocking(stderr_pipe[0]);
+    if (request.type == AuthCommandType::Copilot) {
+        for (int i = 0; i < 20; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            read_pipe_nonblocking(stdout_pipe[0]);
+            read_pipe_nonblocking(stderr_pipe[0]);
+            if (extract_copilot_device_code(capture).has_value()) break;
+            int tmp_status = 0;
+            pid_t w = waitpid(pid, &tmp_status, WNOHANG);
+            if (w != 0) break;
+        }
+    } else {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        read_pipe_nonblocking(stdout_pipe[0]);
+        read_pipe_nonblocking(stderr_pipe[0]);
+    }
 
     int status = 0;
     pid_t wait_result = waitpid(pid, &status, WNOHANG);
 
     read_pipe_nonblocking(stdout_pipe[0]);
     read_pipe_nonblocking(stderr_pipe[0]);
+
+    if (debug_auth && request.type == AuthCommandType::Copilot && !capture.empty()) {
+        std::cerr << "[axproxy-auth-debug] copilot raw output:\n" << capture << "\n";
+    }
 
     close(stdout_pipe[0]);
     close(stderr_pipe[0]);
@@ -148,7 +172,7 @@ int AuthCommandRunner::run(const std::string& executable, const std::string& con
             if (auto code = extract_copilot_device_code(capture); code.has_value()) {
                 message = "Browser opened for GitHub authentication. Device code: " + *code;
             } else {
-                message = "Browser opened for GitHub authentication. Check terminal output for device code.";
+                message = "Browser opened for GitHub authentication, but device code was not captured. Run with AXPROXY_DEBUG_AUTH=1 for raw output.";
             }
             return 0;
         }

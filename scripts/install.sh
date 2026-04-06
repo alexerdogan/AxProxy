@@ -13,6 +13,24 @@ mkdir -p "${BIN_DIR}"
 cp "${BUILD_DIR}/axproxy" "${BIN_DIR}/axproxy"
 chmod +x "${BIN_DIR}/axproxy"
 
+BACKEND_TARGET_DIR="${HOME}/.local/lib/axproxy"
+BACKEND_TARGET="${BACKEND_TARGET_DIR}/cli-proxy-api-plus"
+mkdir -p "${BACKEND_TARGET_DIR}"
+
+if [ ! -x "${BACKEND_TARGET}" ]; then
+  "${ROOT_DIR}/scripts/provision-backend.sh" || true
+fi
+
+if [ -x "${BACKEND_TARGET}" ]; then
+  "${BIN_DIR}/axproxy" config set backend.executable "${BACKEND_TARGET}" || true
+  "${BIN_DIR}/axproxy" config set config.base "${ROOT_DIR}/../CLIProxyAPIPlus/config.yaml" || true
+  "${BIN_DIR}/axproxy" config set backend.health.path "/healthz" || true
+  "${BIN_DIR}/axproxy" config set backend.health.require_version "true" || true
+  "${BIN_DIR}/axproxy" config set backend.health.version_header "x-cpa-version" || true
+else
+  echo "Warning: backend binary not found at ${BACKEND_TARGET}; configure backend.executable manually."
+fi
+
 mkdir -p "${SYSTEMD_USER_DIR}"
 cp "${ROOT_DIR}/systemd/axproxy.service" "${SYSTEMD_USER_DIR}/axproxy.service"
 

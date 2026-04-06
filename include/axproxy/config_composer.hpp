@@ -26,10 +26,12 @@ public:
         const std::vector<std::string>& reserved_provider_ids,
         const std::vector<std::string>& disabled_oauth_provider_keys,
         const std::vector<std::string>& disabled_custom_provider_ids,
+        const std::vector<std::string>& local_client_api_keys,
         const std::vector<std::string>& zai_api_keys,
         const std::vector<ConfigProviderAuthRecord>& custom_provider_auth_records,
         bool include_managed_zai_provider,
         const std::string& managed_zai_provider_name,
+        int backend_port,
         const std::string& output_path
     );
 };
