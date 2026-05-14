@@ -43,6 +43,8 @@ bool ConfigStore::save() const {
         out << k << "=" << v << "\n";
     }
 
+    out.close();
+    ensure_private_file_permissions(runtime_config_path());
     return true;
 }
 

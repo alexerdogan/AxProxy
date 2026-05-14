@@ -58,6 +58,8 @@ bool AuthStore::save() const {
         out << account.provider << "|" << account.label << "|" << account.token << "|" << (account.is_disabled ? "1" : "0") << "\n";
     }
 
+    out.close();
+    ensure_private_file_permissions(auth_db_path());
     return true;
 }
 

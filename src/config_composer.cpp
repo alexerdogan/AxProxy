@@ -11,6 +11,8 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "axproxy/paths.hpp"
+
 namespace axproxy {
 namespace {
 
@@ -600,6 +602,9 @@ ComposeConfigResult ConfigComposer::compose_runtime_config(
         result.error = "failed to write merged config";
         return result;
     }
+
+    out.close();
+    ensure_private_file_permissions(output_path);
 
     result.ok = true;
     result.active_config_path = output_path;

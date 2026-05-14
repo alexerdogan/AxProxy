@@ -23,7 +23,10 @@ fi
 
 if [ -x "${BACKEND_TARGET}" ]; then
   "${BIN_DIR}/axproxy" config set backend.executable "${BACKEND_TARGET}" || true
-  "${BIN_DIR}/axproxy" config set config.base "${ROOT_DIR}/../CLIProxyAPIPlus/config.yaml" || true
+  "${BIN_DIR}/axproxy" config set config.base "${ROOT_DIR}/../CLIProxyAPIPlus/config.example.yaml" || true
+  "${BIN_DIR}/axproxy" config set proxy.port "8317" || true
+  "${BIN_DIR}/axproxy" config set backend.port "8318" || true
+  "${BIN_DIR}/axproxy" config set backend.args "" || true
   "${BIN_DIR}/axproxy" config set backend.health.path "/healthz" || true
   "${BIN_DIR}/axproxy" config set backend.health.require_version "true" || true
   "${BIN_DIR}/axproxy" config set backend.health.version_header "x-cpa-version" || true

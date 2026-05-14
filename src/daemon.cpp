@@ -13,6 +13,7 @@
 #include <csignal>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <random>
@@ -38,6 +39,14 @@ std::string generate_local_api_key() {
         key.push_back(alphabet[dist(gen)]);
     }
     return key;
+}
+
+std::string fingerprint_secret(const std::string& secret) {
+    if (secret.empty()) {
+        return "0";
+    }
+    const auto digest = std::hash<std::string>{}(secret);
+    return std::to_string(secret.size()) + ":" + std::to_string(digest);
 }
 
 void signal_handler(int signal) {
@@ -176,13 +185,17 @@ int Daemon::run_foreground() {
         }
 
         std::string auth_fingerprint;
-        for (const auto& account : auth_store.list()) {
-            auth_fingerprint += account.provider + ":" + account.label + ":" + account.token + ":" + (account.is_disabled ? "1" : "0") + ";";
+        auth_fingerprint += "local:" + fingerprint_secret(local_client_api_key) + ";";
+        for (const auto& rec : custom_provider_auth_records) {
+            auth_fingerprint += rec.provider_id + ":" + fingerprint_secret(rec.api_key) + ":" + (rec.is_disabled ? "1" : "0") + ";";
+        }
+        for (const auto& key : zai_api_keys) {
+            auth_fingerprint += "zai:" + fingerprint_secret(key) + ";";
         }
 
         const std::string fingerprint =
             std::to_string(listen_port) + "|" + std::to_string(backend_port) + "|" +
-            (vercel_enabled ? "1" : "0") + "|" + vercel_api_key + "|" +
+            (vercel_enabled ? "1" : "0") + "|" + fingerprint_secret(vercel_api_key) + "|" +
             compose_result.active_config_path + "|" + backend_executable + "|" + join_args_for_log(backend_args) + "|" +
             probe_config.health_path + "|" + std::to_string(probe_config.timeout_ms) + "|" +
             (probe_config.require_version ? "1" : "0") + "|" + probe_config.version_header + "|" +

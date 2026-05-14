@@ -72,3 +72,6 @@ add_dependencies(test_all_runner
 )
 add_test(NAME test_all_runner COMMAND test_all_runner)
 set_tests_properties(test_all_runner PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+
+add_test(NAME test_cli_smoke COMMAND ${CMAKE_SOURCE_DIR}/tests/test_cli_smoke.sh)
+set_tests_properties(test_cli_smoke PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR} ENVIRONMENT "AXPROXY_BIN=./axproxy")
