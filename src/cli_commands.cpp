@@ -104,13 +104,7 @@ int cmd_health(const std::string& self_path) {
         return 1;
     }
 
-    BackendProbeConfig probe_cfg;
-    probe_cfg.health_path = ctx.config.get("backend.health.path", "/healthz");
-    try { probe_cfg.timeout_ms = std::stoi(ctx.config.get("backend.health.timeout_ms", "1500")); }
-    catch (...) { probe_cfg.timeout_ms = 1500; }
-    const auto rv = lowercase(ctx.config.get("backend.health.require_version", "false"));
-    probe_cfg.require_version = (rv == "1" || rv == "true" || rv == "yes" || rv == "on");
-    probe_cfg.version_header = ctx.config.get("backend.health.version_header", "x-cpa-version");
+    auto probe_cfg = load_probe_config(ctx.config);
 
     auto result = BackendProbe::probe_localhost(static_cast<uint16_t>(ctx.backend_port), probe_cfg);
     if (!result.ok) {

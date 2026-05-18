@@ -52,6 +52,21 @@ static bool has_config_arg(const std::vector<std::string>& args) {
     return false;
 }
 
+ConfigPaths resolve_config_paths(ConfigStore& config) {
+    ConfigPaths paths;
+    const std::string configured_base = config.get("config.base", "");
+    paths.base_config = configured_base.empty() ? base_config_path().string() : configured_base;
+
+    const std::string configured_user = config.get("config.user", "");
+    if (!configured_user.empty()) {
+        paths.user_config = configured_user;
+    } else {
+        const auto default_user = (config_dir() / "config.yaml").string();
+        if (std::filesystem::exists(default_user)) paths.user_config = default_user;
+    }
+    return paths;
+}
+
 bool build_runtime_context(RuntimeContext& ctx, const std::string& self_path, std::string& error) {
     ctx.config.load();
     ctx.auth.load();
@@ -60,19 +75,7 @@ bool build_runtime_context(RuntimeContext& ctx, const std::string& self_path, st
     ctx.backend_port = parse_port(ctx.config.get("backend.port", "8318"), 8318);
     ctx.backend_executable = resolve_backend_executable(ctx.config, self_path);
 
-    const std::string configured_base = ctx.config.get("config.base", "");
-    const std::string base_config = configured_base.empty() ? base_config_path().string() : configured_base;
-
-    const std::string configured_user = ctx.config.get("config.user", "");
-    std::optional<std::string> user_config_path;
-    if (!configured_user.empty()) {
-        user_config_path = configured_user;
-    } else {
-        const auto default_user = (config_dir() / "config.yaml").string();
-        if (std::filesystem::exists(default_user)) {
-            user_config_path = default_user;
-        }
-    }
+    const auto paths = resolve_config_paths(ctx.config);
 
     auto local_client_api_key = ctx.config.get("proxy.local_api_key", "");
     if (local_client_api_key.empty()) {
@@ -99,8 +102,8 @@ bool build_runtime_context(RuntimeContext& ctx, const std::string& self_path, st
     }
 
     const auto compose = ConfigComposer::compose_runtime_config(
-        base_config,
-        user_config_path,
+        paths.base_config,
+        paths.user_config,
         std::vector<std::string>(reserved.begin(), reserved.end()),
         disabled_oauth,
         disabled_custom,

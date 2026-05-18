@@ -1,10 +1,16 @@
 #include "axproxy/cli_commands.hpp"
 
+#include <curl/curl.h>
 #include <iostream>
 #include <string>
 #include <vector>
 
 namespace {
+struct CurlGlobalGuard {
+    CurlGlobalGuard() { curl_global_init(CURL_GLOBAL_DEFAULT); }
+    ~CurlGlobalGuard() { curl_global_cleanup(); }
+};
+
 void print_usage() {
     std::cout << "usage:\n"
               << "  axproxy start [--foreground]\n"
@@ -20,6 +26,8 @@ void print_usage() {
 } // namespace
 
 int main(int argc, char** argv) {
+    CurlGlobalGuard curl_guard;
+
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
 

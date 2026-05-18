@@ -9,7 +9,6 @@
 
 #include <arpa/inet.h>
 #include <cerrno>
-#include <curl/curl.h>
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -32,7 +31,6 @@ void set_client_timeout(int fd) {
 
 HttpProxyServer::HttpProxyServer(uint16_t listen_port, uint16_t backend_port, VercelGatewayConfig vercel_config)
     : listen_port_(listen_port), vercel_config_(std::move(vercel_config)) {
-    curl_global_init(CURL_GLOBAL_DEFAULT);
     forwarders_[static_cast<int>(ForwardTarget::Backend)] = std::make_unique<BackendForwarder>(backend_port);
     forwarders_[static_cast<int>(ForwardTarget::Amp)] = std::make_unique<AmpForwarder>();
     if (vercel_config_.is_active()) {
@@ -40,9 +38,7 @@ HttpProxyServer::HttpProxyServer(uint16_t listen_port, uint16_t backend_port, Ve
     }
 }
 
-HttpProxyServer::~HttpProxyServer() {
-    curl_global_cleanup();
-}
+HttpProxyServer::~HttpProxyServer() = default;
 
 int HttpProxyServer::run(const std::atomic<bool>& running) const {
     SocketGuard server_guard(socket(AF_INET, SOCK_STREAM, 0));

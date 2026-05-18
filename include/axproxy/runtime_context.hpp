@@ -10,6 +10,13 @@
 
 namespace axproxy {
 
+struct ConfigPaths {
+    std::string base_config;
+    std::optional<std::string> user_config;
+};
+
+ConfigPaths resolve_config_paths(ConfigStore& config);
+
 struct RuntimeContext {
     ConfigStore config;
     AuthStore auth;

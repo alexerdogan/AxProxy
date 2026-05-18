@@ -1,4 +1,5 @@
 #include "axproxy/backend_probe.hpp"
+#include "axproxy/config_store.hpp"
 #include "axproxy/string_utils.hpp"
 
 #include <curl/curl.h>
@@ -6,6 +7,25 @@
 #include <string>
 
 namespace axproxy {
+
+BackendProbeConfig load_probe_config(ConfigStore& config) {
+    BackendProbeConfig probe;
+    probe.health_path = config.get("backend.health.path", "/healthz");
+    if (probe.health_path.empty()) probe.health_path = "/healthz";
+
+    try { probe.timeout_ms = std::stoi(config.get("backend.health.timeout_ms", "1500")); }
+    catch (...) { probe.timeout_ms = 1500; }
+    if (probe.timeout_ms <= 0) probe.timeout_ms = 1500;
+
+    const auto rv = lowercase(config.get("backend.health.require_version", "false"));
+    probe.require_version = (rv == "1" || rv == "true" || rv == "yes" || rv == "on");
+
+    probe.version_header = config.get("backend.health.version_header", "x-cpa-version");
+    if (probe.version_header.empty()) probe.version_header = "x-cpa-version";
+
+    return probe;
+}
+
 namespace {
 
 size_t write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {

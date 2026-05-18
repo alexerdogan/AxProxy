@@ -5,12 +5,16 @@
 
 namespace axproxy {
 
+class ConfigStore;
+
 struct BackendProbeConfig {
     std::string health_path{"/healthz"};
     int timeout_ms{1500};
     bool require_version{false};
     std::string version_header{"x-cpa-version"};
 };
+
+BackendProbeConfig load_probe_config(ConfigStore& config);
 
 struct BackendProbeResult {
     bool ok{false};

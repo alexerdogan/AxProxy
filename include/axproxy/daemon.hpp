@@ -21,8 +21,8 @@ public:
 private:
     using file_time = std::filesystem::file_time_type;
 
-    BackendProbeConfig load_probe_config(ConfigStore& config) const;
-    std::string compute_fingerprint(const struct RuntimeContext& ctx, ConfigStore& config,
+    std::string compute_fingerprint(const struct RuntimeContext& ctx,
+                                     bool vercel_enabled, const std::string& vercel_api_key,
                                      const BackendProbeConfig& probe_config) const;
 
     bool wait_for_backend_ready(pid_t pid, uint16_t backend_port, const BackendProbeConfig& probe_config, int timeout_ms, std::ostream& log) const;

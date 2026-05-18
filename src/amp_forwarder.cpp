@@ -3,24 +3,12 @@
 #include "axproxy/string_utils.hpp"
 
 #include <curl/curl.h>
-#include <functional>
 #include <string>
 #include <vector>
 
 namespace axproxy {
 
 namespace {
-
-size_t curl_write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
-    static_cast<std::string*>(userdata)->append(ptr, size * nmemb);
-    return size * nmemb;
-}
-
-size_t curl_header_cb(char* buffer, size_t size, size_t nitems, void* userdata) {
-    static_cast<std::vector<std::string>*>(userdata)->emplace_back(buffer, size * nitems);
-    return size * nitems;
-}
-
 std::string rewrite_amp_header_line(std::string line) {
     if (line == "\r\n") return line;
     const auto lower = lowercase(line);
@@ -39,28 +27,6 @@ std::string rewrite_amp_header_line(std::string line) {
     replace_all(line, "Domain=ampcode.com", "Domain=localhost");
     return line;
 }
-
-std::vector<std::pair<std::string, std::string>> parse_curl_headers(
-    const std::vector<std::string>& raw_headers,
-    const std::function<std::string(std::string)>& rewriter = nullptr
-) {
-    std::vector<std::pair<std::string, std::string>> out;
-    for (auto line : raw_headers) {
-        if (rewriter) line = rewriter(std::move(line));
-        if (line == "\r\n" || starts_with(lowercase(line), "http/")) continue;
-        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
-        const auto sep = line.find(':');
-        if (sep == std::string::npos) continue;
-        auto name = line.substr(0, sep);
-        auto value = line.substr(sep + 1);
-        while (!value.empty() && value.front() == ' ') value.erase(value.begin());
-        const auto ln = lowercase(name);
-        if (ln == "content-length" || ln == "connection" || ln == "transfer-encoding") continue;
-        out.emplace_back(name, value);
-    }
-    return out;
-}
-
 } // namespace
 
 bool AmpForwarder::forward(int client_fd, const HttpRequest& request, const RewriteResult& rewritten) const {
@@ -97,7 +63,7 @@ bool AmpForwarder::forward(int client_fd, const HttpRequest& request, const Rewr
 
     if (rc != CURLE_OK) return false;
 
-    auto out_headers = parse_curl_headers(raw_headers, rewrite_amp_header_line);
+    auto out_headers = parse_curl_response_headers(raw_headers, rewrite_amp_header_line);
     auto response = build_http_response(static_cast<int>(status), out_headers, body);
     return send_all(client_fd, response.data(), response.size()) >= 0;
 }

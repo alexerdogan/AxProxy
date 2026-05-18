@@ -11,33 +11,6 @@ namespace axproxy {
 namespace {
 constexpr const char* kVercelHost = "ai-gateway.vercel.sh";
 constexpr const char* kAnthropicVersion = "2023-06-01";
-
-size_t curl_write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
-    static_cast<std::string*>(userdata)->append(ptr, size * nmemb);
-    return size * nmemb;
-}
-
-size_t curl_header_cb(char* buffer, size_t size, size_t nitems, void* userdata) {
-    static_cast<std::vector<std::string>*>(userdata)->emplace_back(buffer, size * nitems);
-    return size * nitems;
-}
-
-std::vector<std::pair<std::string, std::string>> parse_curl_headers(const std::vector<std::string>& raw_headers) {
-    std::vector<std::pair<std::string, std::string>> out;
-    for (auto line : raw_headers) {
-        if (line == "\r\n" || starts_with(lowercase(line), "http/")) continue;
-        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
-        const auto sep = line.find(':');
-        if (sep == std::string::npos) continue;
-        auto name = line.substr(0, sep);
-        auto value = line.substr(sep + 1);
-        while (!value.empty() && value.front() == ' ') value.erase(value.begin());
-        const auto ln = lowercase(name);
-        if (ln == "content-length" || ln == "connection" || ln == "transfer-encoding") continue;
-        out.emplace_back(name, value);
-    }
-    return out;
-}
 } // namespace
 
 bool VercelForwarder::forward(int client_fd, const HttpRequest& request, const RewriteResult& rewritten) const {
@@ -85,7 +58,7 @@ bool VercelForwarder::forward(int client_fd, const HttpRequest& request, const R
 
     if (rc != CURLE_OK) return false;
 
-    auto out_headers = parse_curl_headers(raw_headers);
+    auto out_headers = parse_curl_response_headers(raw_headers);
     auto response = build_http_response(static_cast<int>(status), out_headers, body);
     return send_all(client_fd, response.data(), response.size()) >= 0;
 }

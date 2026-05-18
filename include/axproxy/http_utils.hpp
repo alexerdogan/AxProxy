@@ -1,7 +1,7 @@
 #pragma once
 
+#include <functional>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,6 +24,14 @@ void append_anthropic_beta(
     std::vector<std::pair<std::string, std::string>>& out_headers,
     const std::optional<std::string>& existing,
     bool thinking_enabled
+);
+
+size_t curl_write_cb(char* ptr, size_t size, size_t nmemb, void* userdata);
+size_t curl_header_cb(char* buffer, size_t size, size_t nitems, void* userdata);
+
+std::vector<std::pair<std::string, std::string>> parse_curl_response_headers(
+    const std::vector<std::string>& raw_headers,
+    const std::function<std::string(std::string)>& line_rewriter = nullptr
 );
 
 } // namespace axproxy

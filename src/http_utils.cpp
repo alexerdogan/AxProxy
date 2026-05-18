@@ -1,6 +1,8 @@
 #include "axproxy/http_utils.hpp"
+#include "axproxy/string_utils.hpp"
 
 #include <cerrno>
+#include <sstream>
 #include <sys/socket.h>
 
 namespace axproxy {
@@ -69,6 +71,37 @@ void append_anthropic_beta(
         return;
     }
     out_headers.emplace_back("anthropic-beta", kInterleavedThinkingBeta);
+}
+
+size_t curl_write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    static_cast<std::string*>(userdata)->append(ptr, size * nmemb);
+    return size * nmemb;
+}
+
+size_t curl_header_cb(char* buffer, size_t size, size_t nitems, void* userdata) {
+    static_cast<std::vector<std::string>*>(userdata)->emplace_back(buffer, size * nitems);
+    return size * nitems;
+}
+
+std::vector<std::pair<std::string, std::string>> parse_curl_response_headers(
+    const std::vector<std::string>& raw_headers,
+    const std::function<std::string(std::string)>& line_rewriter
+) {
+    std::vector<std::pair<std::string, std::string>> out;
+    for (auto line : raw_headers) {
+        if (line_rewriter) line = line_rewriter(std::move(line));
+        if (line == "\r\n" || starts_with(lowercase(line), "http/")) continue;
+        while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) line.pop_back();
+        const auto sep = line.find(':');
+        if (sep == std::string::npos) continue;
+        auto name = line.substr(0, sep);
+        auto value = line.substr(sep + 1);
+        while (!value.empty() && value.front() == ' ') value.erase(value.begin());
+        const auto ln = lowercase(name);
+        if (ln == "content-length" || ln == "connection" || ln == "transfer-encoding") continue;
+        out.emplace_back(name, value);
+    }
+    return out;
 }
 
 } // namespace axproxy

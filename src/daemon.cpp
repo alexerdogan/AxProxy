@@ -82,19 +82,10 @@ int Daemon::run_foreground() {
         // Quick mtime check: resolve config paths to determine if reload needed
         ConfigStore config;
         config.load();
-        const std::string configured_base = config.get("config.base", "");
-        const std::string base_config = configured_base.empty() ? base_config_path().string() : configured_base;
-        const std::string configured_user = config.get("config.user", "");
-        std::optional<std::string> user_config_path;
-        if (!configured_user.empty()) {
-            user_config_path = configured_user;
-        } else {
-            const auto default_user = (config_dir() / "config.yaml").string();
-            if (std::filesystem::exists(default_user)) user_config_path = default_user;
-        }
+        const auto paths = resolve_config_paths(config);
 
         const bool backend_dead = backend_pid > 0 && !pm.is_running(backend_pid);
-        const bool files_changed = config_files_changed(base_config, user_config_path);
+        const bool files_changed = config_files_changed(paths.base_config, paths.user_config);
 
         if (!backend_dead && !files_changed && !applied_fingerprint.empty()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -103,8 +94,8 @@ int Daemon::run_foreground() {
 
         last_runtime_mtime_ = safe_mtime(runtime_config_path());
         last_auth_mtime_ = safe_mtime(auth_db_path());
-        last_base_mtime_ = safe_mtime(base_config);
-        last_user_mtime_ = user_config_path.has_value() ? safe_mtime(*user_config_path) : file_time{};
+        last_base_mtime_ = safe_mtime(paths.base_config);
+        last_user_mtime_ = paths.user_config.has_value() ? safe_mtime(*paths.user_config) : file_time{};
 
         // Build runtime context (shared with CLI commands)
         RuntimeContext ctx;
@@ -122,7 +113,7 @@ int Daemon::run_foreground() {
         const std::string vercel_api_key = ctx.config.get("vercel.api_key", "");
         const auto probe_config = load_probe_config(ctx.config);
 
-        const std::string fingerprint = compute_fingerprint(ctx, ctx.config, probe_config);
+        const std::string fingerprint = compute_fingerprint(ctx, vercel_enabled, vercel_api_key, probe_config);
 
         if (backend_dead) {
             log << "backend died; restarting cycle\n";
@@ -181,30 +172,9 @@ int Daemon::run_foreground() {
     return 0;
 }
 
-BackendProbeConfig Daemon::load_probe_config(ConfigStore& config) const {
-    BackendProbeConfig probe;
-    probe.health_path = config.get("backend.health.path", "/healthz");
-    if (probe.health_path.empty()) probe.health_path = "/healthz";
-
-    try { probe.timeout_ms = std::stoi(config.get("backend.health.timeout_ms", "1500")); }
-    catch (...) { probe.timeout_ms = 1500; }
-    if (probe.timeout_ms <= 0) probe.timeout_ms = 1500;
-
-    const auto rv = lowercase(config.get("backend.health.require_version", "false"));
-    probe.require_version = (rv == "1" || rv == "true" || rv == "yes" || rv == "on");
-
-    probe.version_header = config.get("backend.health.version_header", "x-cpa-version");
-    if (probe.version_header.empty()) probe.version_header = "x-cpa-version";
-
-    return probe;
-}
-
-std::string Daemon::compute_fingerprint(const RuntimeContext& ctx, ConfigStore& config,
+std::string Daemon::compute_fingerprint(const RuntimeContext& ctx,
+                                         bool vercel_enabled, const std::string& vercel_api_key,
                                          const BackendProbeConfig& probe_config) const {
-    const bool vercel_enabled = lowercase(config.get("vercel.enabled", "false")) == "true" ||
-                                 config.get("vercel.enabled", "false") == "1";
-    const std::string vercel_api_key = config.get("vercel.api_key", "");
-
     std::string auth_fp;
     if (!ctx.local_client_api_keys.empty())
         auth_fp += "local:" + fingerprint_secret(ctx.local_client_api_keys[0]) + ";";
