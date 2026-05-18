@@ -14,6 +14,8 @@ public:
     std::string get(const std::string& key, const std::string& fallback = "") const;
     std::unordered_map<std::string, std::string> all() const;
 
+    static std::string generate_local_api_key();
+
 private:
     std::unordered_map<std::string, std::string> values_;
 };

@@ -1,9 +1,8 @@
 #include "axproxy/backend_probe.hpp"
+#include "axproxy/string_utils.hpp"
 
 #include <curl/curl.h>
 
-#include <algorithm>
-#include <cctype>
 #include <string>
 
 namespace axproxy {
@@ -13,20 +12,6 @@ size_t write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* out = static_cast<std::string*>(userdata);
     out->append(ptr, size * nmemb);
     return size * nmemb;
-}
-
-std::string to_lower(std::string value) {
-    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return value;
-}
-
-void trim_inplace(std::string& s) {
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) {
-        s.erase(s.begin());
-    }
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) {
-        s.pop_back();
-    }
 }
 
 struct HeaderCapture {
@@ -43,14 +28,12 @@ size_t header_cb(char* buffer, size_t size, size_t nitems, void* userdata) {
         return size * nitems;
     }
 
-    std::string key = to_lower(line.substr(0, sep));
+    std::string key = lowercase(line.substr(0, sep));
     if (key != capture->target_header) {
         return size * nitems;
     }
 
-    auto value = line.substr(sep + 1);
-    trim_inplace(value);
-    capture->version = value;
+    capture->version = trim(line.substr(sep + 1));
     return size * nitems;
 }
 
@@ -66,7 +49,7 @@ BackendProbeResult BackendProbe::probe_localhost(uint16_t port, const BackendPro
     }
 
     std::string body;
-    HeaderCapture capture{to_lower(config.version_header), ""};
+    HeaderCapture capture{lowercase(config.version_header), ""};
 
     std::string path = config.health_path.empty() ? "/healthz" : config.health_path;
     if (path.front() != '/') {

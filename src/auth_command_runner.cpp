@@ -14,6 +14,14 @@
 
 namespace axproxy {
 
+namespace {
+constexpr int kGeminiLoginDelaySec = 3;
+constexpr int kCodexLoginDelaySec = 12;
+constexpr int kQwenLoginDelaySec = 10;
+constexpr int kCopilotPollIntervalMs = 300;
+constexpr int kCopilotMaxPolls = 20;
+} // namespace
+
 std::optional<AuthCommandRequest> AuthCommandRunner::parse(const std::string& provider, const std::optional<std::string>& email) {
     if (provider == "claude") return AuthCommandRequest{AuthCommandType::Claude, std::nullopt};
     if (provider == "codex") return AuthCommandRequest{AuthCommandType::Codex, std::nullopt};
@@ -109,16 +117,31 @@ int AuthCommandRunner::run(const std::string& executable, const std::string& con
     close(stdout_pipe[1]);
     close(stderr_pipe[1]);
 
+    auto write_all = [](int fd, const void* data, size_t len) -> bool {
+        const char* ptr = static_cast<const char*>(data);
+        size_t remaining = len;
+        while (remaining > 0) {
+            ssize_t n = ::write(fd, ptr, remaining);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                return false;
+            }
+            ptr += n;
+            remaining -= static_cast<size_t>(n);
+        }
+        return true;
+    };
+
     if (request.type == AuthCommandType::Gemini || request.type == AuthCommandType::Codex) {
-        std::this_thread::sleep_for(std::chrono::seconds(request.type == AuthCommandType::Gemini ? 3 : 12));
+        std::this_thread::sleep_for(std::chrono::seconds(request.type == AuthCommandType::Gemini ? kGeminiLoginDelaySec : kCodexLoginDelaySec));
         const char nl = '\n';
-        write(stdin_pipe[1], &nl, 1);
+        (void)write_all(stdin_pipe[1], &nl, 1);
     }
 
     if (request.type == AuthCommandType::Qwen && request.qwen_email.has_value()) {
-        std::this_thread::sleep_for(std::chrono::seconds(10));
+        std::this_thread::sleep_for(std::chrono::seconds(kQwenLoginDelaySec));
         auto line = *request.qwen_email + "\n";
-        write(stdin_pipe[1], line.data(), line.size());
+        (void)write_all(stdin_pipe[1], line.data(), line.size());
     }
 
     close(stdin_pipe[1]);
@@ -139,8 +162,8 @@ int AuthCommandRunner::run(const std::string& executable, const std::string& con
     if (flags_err >= 0) fcntl(stderr_pipe[0], F_SETFL, flags_err | O_NONBLOCK);
 
     if (request.type == AuthCommandType::Copilot) {
-        for (int i = 0; i < 20; ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        for (int i = 0; i < kCopilotMaxPolls; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(kCopilotPollIntervalMs));
             read_pipe_nonblocking(stdout_pipe[0]);
             read_pipe_nonblocking(stderr_pipe[0]);
             if (extract_copilot_device_code(capture).has_value()) break;

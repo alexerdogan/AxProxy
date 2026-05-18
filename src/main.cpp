@@ -1,44 +1,24 @@
 #include "axproxy/auth_command_runner.hpp"
 #include "axproxy/auth_store.hpp"
 #include "axproxy/backend_probe.hpp"
-#include "axproxy/config_composer.hpp"
 #include "axproxy/config_store.hpp"
 #include "axproxy/daemon.hpp"
-#include "axproxy/http_proxy_server.hpp"
 #include "axproxy/paths.hpp"
 #include "axproxy/process_manager.hpp"
 #include "axproxy/provider_catalog.hpp"
+#include "axproxy/runtime_context.hpp"
+#include "axproxy/string_utils.hpp"
 
-#include <atomic>
 #include <chrono>
-#include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <optional>
-#include <random>
-#include <sstream>
 #include <string>
 #include <thread>
-#include <unordered_set>
 #include <vector>
 
 namespace {
-
-std::string generate_local_api_key() {
-    static constexpr char alphabet[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    std::uniform_int_distribution<size_t> dist(0, sizeof(alphabet) - 2);
-
-    std::string key = "axp_";
-    key.reserve(36);
-    for (int i = 0; i < 32; ++i) {
-        key.push_back(alphabet[dist(gen)]);
-    }
-    return key;
-}
 
 bool is_oauth_managed_provider(const std::string& provider) {
     const auto& oauth_map = axproxy::ProviderCatalog::oauth_provider_keys();
@@ -52,152 +32,6 @@ bool is_oauth_managed_provider(const std::string& provider) {
         }
     }
     return false;
-}
-
-std::vector<std::string> split_csv(const std::string& raw) {
-    std::vector<std::string> out;
-    std::istringstream ss(raw);
-    std::string item;
-    while (std::getline(ss, item, ',')) {
-        while (!item.empty() && std::isspace(static_cast<unsigned char>(item.front()))) item.erase(item.begin());
-        while (!item.empty() && std::isspace(static_cast<unsigned char>(item.back()))) item.pop_back();
-        if (!item.empty()) out.push_back(item);
-    }
-    return out;
-}
-
-struct RuntimeContext {
-    axproxy::ConfigStore config;
-    axproxy::AuthStore auth;
-
-    int proxy_port = 8317;
-    int backend_port = 8318;
-
-    std::string backend_executable;
-    std::vector<std::string> backend_args;
-
-    std::string active_config_path;
-    std::vector<std::string> local_client_api_keys;
-    std::vector<std::string> zai_api_keys;
-    std::vector<axproxy::ConfigProviderAuthRecord> custom_provider_auth_records;
-};
-
-bool build_runtime_context(RuntimeContext& ctx, const std::string& self_path, std::string& error) {
-    ctx.config.load();
-    ctx.auth.load();
-
-    ctx.proxy_port = 8317;
-    ctx.backend_port = 8318;
-    try {
-        const int pp = std::stoi(ctx.config.get("proxy.port", "8317"));
-        if (pp > 0 && pp <= 65535) ctx.proxy_port = pp;
-    } catch (...) {
-    }
-    try {
-        const int bp = std::stoi(ctx.config.get("backend.port", "8318"));
-        if (bp > 0 && bp <= 65535) ctx.backend_port = bp;
-    } catch (...) {
-    }
-
-    ctx.backend_executable = ctx.config.get("backend.executable", "");
-    if (ctx.backend_executable.empty()) {
-        const auto provisioned = axproxy::provisioned_backend_path();
-        const auto bundled = axproxy::bundled_backend_path();
-        if (std::filesystem::exists(provisioned)) {
-            ctx.backend_executable = provisioned.string();
-        } else if (std::filesystem::exists(bundled)) {
-            ctx.backend_executable = bundled.string();
-        } else {
-            const auto self_dir = std::filesystem::path(self_path).parent_path();
-            const auto sibling = self_dir / "cli-proxy-api-plus";
-            if (!self_dir.empty() && std::filesystem::exists(sibling)) {
-                ctx.backend_executable = sibling.string();
-            } else {
-                ctx.backend_executable = "cli-proxy-api-plus";
-            }
-        }
-    }
-
-    const std::string configured_base_config = ctx.config.get("config.base", "");
-    const std::string base_config = configured_base_config.empty() ? axproxy::base_config_path().string() : configured_base_config;
-
-    const std::string configured_user_config = ctx.config.get("config.user", "");
-    std::optional<std::string> user_config_path;
-    if (!configured_user_config.empty()) {
-        user_config_path = configured_user_config;
-    } else {
-        const auto default_user = (axproxy::config_dir() / "config.yaml").string();
-        if (std::filesystem::exists(default_user)) {
-            user_config_path = default_user;
-        }
-    }
-
-    auto local_client_api_key = ctx.config.get("proxy.local_api_key", "");
-    if (local_client_api_key.empty()) {
-        local_client_api_key = generate_local_api_key();
-        ctx.config.set("proxy.local_api_key", local_client_api_key);
-        ctx.config.save();
-    }
-    ctx.local_client_api_keys = {local_client_api_key};
-
-    const auto disabled_oauth_keys = split_csv(ctx.config.get("provider.disabled_oauth", ""));
-    const auto disabled_custom_provider_ids = split_csv(ctx.config.get("provider.disabled_custom", ""));
-
-    const auto& reserved = axproxy::ProviderCatalog::reserved_custom_provider_keys();
-    for (const auto& account : ctx.auth.list()) {
-        if (account.provider.empty() || account.token.empty()) continue;
-        if (account.provider == axproxy::ProviderCatalog::managed_zai_provider_name && !account.is_disabled) {
-            ctx.zai_api_keys.push_back(account.token);
-            continue;
-        }
-        if (reserved.count(account.provider)) continue;
-        ctx.custom_provider_auth_records.push_back({account.provider, account.token, account.is_disabled});
-    }
-
-    const auto compose = axproxy::ConfigComposer::compose_runtime_config(
-        base_config,
-        user_config_path,
-        std::vector<std::string>(reserved.begin(), reserved.end()),
-        disabled_oauth_keys,
-        disabled_custom_provider_ids,
-        ctx.local_client_api_keys,
-        ctx.zai_api_keys,
-        ctx.custom_provider_auth_records,
-        true,
-        axproxy::ProviderCatalog::managed_zai_provider_name,
-        ctx.backend_port,
-        axproxy::merged_config_path().string()
-    );
-
-    if (!compose.ok) {
-        error = compose.error;
-        return false;
-    }
-
-    ctx.active_config_path = compose.active_config_path;
-
-    ctx.backend_args.clear();
-    {
-        std::istringstream ss(ctx.config.get("backend.args", ""));
-        std::string token;
-        while (ss >> token) {
-            ctx.backend_args.push_back(token);
-        }
-    }
-
-    bool has_explicit_config = false;
-    for (const auto& arg : ctx.backend_args) {
-        if (arg == "--config" || arg == "-config" || arg.rfind("--config=", 0) == 0 || arg.rfind("-config=", 0) == 0) {
-            has_explicit_config = true;
-            break;
-        }
-    }
-    if (!has_explicit_config) {
-        ctx.backend_args.push_back("--config");
-        ctx.backend_args.push_back(ctx.active_config_path);
-    }
-
-    return true;
 }
 
 int cmd_start(bool foreground, const std::string& self_path) {
@@ -246,8 +80,16 @@ int cmd_stop() {
 
     pid_t pid = 0;
     in >> pid;
+    in.close();
 
     axproxy::ProcessManager pm;
+    if (!pm.is_running(pid)) {
+        std::cerr << "stale pid file (pid=" << pid << " not running), removing\n";
+        std::error_code ec;
+        std::filesystem::remove(axproxy::pid_file_path(), ec);
+        return 1;
+    }
+
     if (!pm.terminate(pid)) {
         std::cerr << "failed to stop pid=" << pid << "\n";
         return 1;
@@ -289,9 +131,9 @@ int cmd_logs() {
 }
 
 int cmd_health(const std::string& self_path) {
-    RuntimeContext ctx;
+    axproxy::RuntimeContext ctx;
     std::string error;
-    if (!build_runtime_context(ctx, self_path, error)) {
+    if (!axproxy::build_runtime_context(ctx, self_path, error)) {
         std::cerr << "health: config error: " << error << "\n";
         return 1;
     }
@@ -328,9 +170,9 @@ int cmd_health(const std::string& self_path) {
 }
 
 int cmd_providers(const std::string& self_path) {
-    RuntimeContext ctx;
+    axproxy::RuntimeContext ctx;
     std::string error;
-    if (!build_runtime_context(ctx, self_path, error)) {
+    if (!axproxy::build_runtime_context(ctx, self_path, error)) {
         std::cerr << "providers: config error: " << error << "\n";
         return 1;
     }
@@ -369,9 +211,9 @@ int cmd_providers(const std::string& self_path) {
 }
 
 int cmd_doctor(const std::string& self_path) {
-    RuntimeContext ctx;
+    axproxy::RuntimeContext ctx;
     std::string error;
-    if (!build_runtime_context(ctx, self_path, error)) {
+    if (!axproxy::build_runtime_context(ctx, self_path, error)) {
         std::cerr << "doctor: config compose failed: " << error << "\n";
         return 1;
     }
@@ -509,9 +351,9 @@ int cmd_auth(const std::vector<std::string>& args, const std::string& self_path)
             return 1;
         }
 
-        RuntimeContext ctx;
+        axproxy::RuntimeContext ctx;
         std::string build_error;
-        if (!build_runtime_context(ctx, self_path, build_error)) {
+        if (!axproxy::build_runtime_context(ctx, self_path, build_error)) {
             std::cerr << "failed to compose runtime config: " << build_error << "\n";
             return 1;
         }

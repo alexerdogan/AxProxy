@@ -1,7 +1,7 @@
 #include "axproxy/thinking_transformer.hpp"
+#include "axproxy/string_utils.hpp"
 
 #include <algorithm>
-#include <nlohmann/json.hpp>
 #include <string>
 
 namespace axproxy {
@@ -10,74 +10,41 @@ constexpr int kHardTokenCap = 32000;
 constexpr int kMinimumHeadroom = 1024;
 constexpr double kHeadroomRatio = 0.1;
 
-bool starts_with(const std::string& value, const std::string& prefix) {
-    return value.rfind(prefix, 0) == 0;
-}
-
 bool contains(const std::string& value, const std::string& token) {
     return value.find(token) != std::string::npos;
 }
 
-void strip_cache_control_recursive(nlohmann::json& node, bool& modified) {
+void strip_cache_control_recursive(nlohmann::json& node) {
     if (node.is_object()) {
-        auto it = node.find("cache_control");
-        if (it != node.end()) {
-            node.erase(it);
-            modified = true;
-        }
+        node.erase("cache_control");
         for (auto& [_, child] : node.items()) {
-            strip_cache_control_recursive(child, modified);
+            strip_cache_control_recursive(child);
         }
         return;
     }
 
     if (node.is_array()) {
         for (auto& child : node) {
-            strip_cache_control_recursive(child, modified);
+            strip_cache_control_recursive(child);
         }
     }
 }
 } // namespace
 
-bool ThinkingTransformer::is_claude_model_request(const std::string& body) {
-    try {
-        auto j = nlohmann::json::parse(body);
-        if (!j.is_object() || !j.contains("model") || !j["model"].is_string()) {
-            return false;
-        }
-        const auto model = j["model"].get<std::string>();
-        return starts_with(model, "claude-") || starts_with(model, "gemini-claude-");
-    } catch (...) {
+bool ThinkingTransformer::is_claude_model(const nlohmann::json& j) {
+    if (!j.is_object() || !j.contains("model") || !j["model"].is_string()) {
         return false;
     }
+    const auto model = j["model"].get<std::string>();
+    return starts_with(model, "claude-") || starts_with(model, "gemini-claude-");
 }
 
-std::string ThinkingTransformer::strip_cache_control(const std::string& body) {
-    nlohmann::json j;
-    try {
-        j = nlohmann::json::parse(body);
-    } catch (...) {
-        return body;
-    }
-
-    bool modified = false;
-    strip_cache_control_recursive(j, modified);
-    if (!modified) {
-        return body;
-    }
-
-    return j.dump();
+void ThinkingTransformer::strip_cache_control(nlohmann::json& j) {
+    strip_cache_control_recursive(j);
 }
 
-ThinkingTransformResult ThinkingTransformer::transform(const std::string& body) {
-    ThinkingTransformResult result{body, false};
-
-    nlohmann::json j;
-    try {
-        j = nlohmann::json::parse(body);
-    } catch (...) {
-        return result;
-    }
+ThinkingTransformResult ThinkingTransformer::transform(nlohmann::json& j) {
+    ThinkingTransformResult result{};
 
     if (!j.is_object() || !j.contains("model") || !j["model"].is_string()) {
         return result;
@@ -120,13 +87,11 @@ ThinkingTransformResult ThinkingTransformer::transform(const std::string& body) 
     try {
         budget = std::stoi(budget_str);
     } catch (...) {
-        result.body = j.dump();
         result.thinking_enabled = true;
         return result;
     }
 
     if (budget <= 0) {
-        result.body = j.dump();
         result.thinking_enabled = true;
         return result;
     }
@@ -176,7 +141,6 @@ ThinkingTransformResult ThinkingTransformer::transform(const std::string& body) 
         }
     }
 
-    result.body = j.dump();
     result.thinking_enabled = true;
     return result;
 }

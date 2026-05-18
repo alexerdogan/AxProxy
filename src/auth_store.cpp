@@ -6,6 +6,58 @@
 
 namespace axproxy {
 
+namespace {
+
+std::string escape_field(const std::string& value) {
+    std::string out;
+    out.reserve(value.size());
+    for (char c : value) {
+        if (c == '|') {
+            out += "\\|";
+        } else if (c == '\\') {
+            out += "\\\\";
+        } else {
+            out += c;
+        }
+    }
+    return out;
+}
+
+std::string unescape_field(const std::string& value) {
+    std::string out;
+    out.reserve(value.size());
+    for (size_t i = 0; i < value.size(); ++i) {
+        if (value[i] == '\\' && i + 1 < value.size()) {
+            out += value[i + 1];
+            ++i;
+        } else {
+            out += value[i];
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> split_record(const std::string& line) {
+    std::vector<std::string> fields;
+    std::string current;
+    for (size_t i = 0; i < line.size(); ++i) {
+        if (line[i] == '\\' && i + 1 < line.size()) {
+            current += line[i];
+            current += line[i + 1];
+            ++i;
+        } else if (line[i] == '|') {
+            fields.push_back(unescape_field(current));
+            current.clear();
+        } else {
+            current += line[i];
+        }
+    }
+    fields.push_back(unescape_field(current));
+    return fields;
+}
+
+} // namespace
+
 bool AuthStore::load() {
     accounts_.clear();
     ensure_runtime_dirs();
@@ -21,24 +73,20 @@ bool AuthStore::load() {
             continue;
         }
 
-        auto p1 = line.find('|');
-        auto p2 = p1 == std::string::npos ? std::string::npos : line.find('|', p1 + 1);
-        auto p3 = p2 == std::string::npos ? std::string::npos : line.find('|', p2 + 1);
-        if (p1 == std::string::npos || p2 == std::string::npos) {
+        auto fields = split_record(line);
+        if (fields.size() < 3) {
             continue;
         }
 
         AuthAccount account;
-        account.provider = line.substr(0, p1);
-        account.label = line.substr(p1 + 1, p2 - p1 - 1);
+        account.provider = fields[0];
+        account.label = fields[1];
+        account.token = fields[2];
+        account.is_disabled = false;
 
-        if (p3 == std::string::npos) {
-            account.token = line.substr(p2 + 1);
-            account.is_disabled = false;
-        } else {
-            account.token = line.substr(p2 + 1, p3 - p2 - 1);
-            const auto disabled_flag = line.substr(p3 + 1);
-            account.is_disabled = (disabled_flag == "1" || disabled_flag == "true");
+        if (fields.size() >= 4) {
+            const auto& flag = fields[3];
+            account.is_disabled = (flag == "1" || flag == "true");
         }
 
         accounts_.push_back(account);
@@ -55,7 +103,10 @@ bool AuthStore::save() const {
     }
 
     for (const auto& account : accounts_) {
-        out << account.provider << "|" << account.label << "|" << account.token << "|" << (account.is_disabled ? "1" : "0") << "\n";
+        out << escape_field(account.provider) << "|"
+            << escape_field(account.label) << "|"
+            << escape_field(account.token) << "|"
+            << (account.is_disabled ? "1" : "0") << "\n";
     }
 
     out.close();

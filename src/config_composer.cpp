@@ -12,27 +12,10 @@
 #include <unordered_set>
 
 #include "axproxy/paths.hpp"
+#include "axproxy/string_utils.hpp"
 
 namespace axproxy {
 namespace {
-
-bool starts_with(const std::string& value, const std::string& prefix) {
-    return value.rfind(prefix, 0) == 0;
-}
-
-bool ends_with(const std::string& value, const std::string& suffix) {
-    return value.size() >= suffix.size() && value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
-}
-
-std::string trim(std::string value) {
-    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) {
-        value.erase(value.begin());
-    }
-    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) {
-        value.pop_back();
-    }
-    return value;
-}
 
 nlohmann::json parse_scalar(const std::string& raw) {
     const auto v = trim(raw);
@@ -61,7 +44,7 @@ nlohmann::json parse_scalar(const std::string& raw) {
     return v;
 }
 
-bool parse_yaml_like_to_json(const std::string& path, nlohmann::json& out, std::string& error) {
+bool parse_yaml_like_to_json(const std::string& path, nlohmann::json& out, std::string& /*error*/) {
     std::ifstream in(path);
     if (!in.is_open()) {
         out = nlohmann::json::object();

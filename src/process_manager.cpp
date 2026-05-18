@@ -1,6 +1,8 @@
 #include "axproxy/process_manager.hpp"
 
 #include <csignal>
+#include <dirent.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/wait.h>
 #include <vector>
@@ -9,8 +11,24 @@ namespace axproxy {
 
 pid_t ProcessManager::launch(const LaunchSpec& spec) const {
     pid_t child = fork();
-    if (child != 0) {
+    if (child < 0) {
+        return -1;
+    }
+    if (child > 0) {
         return child;
+    }
+
+    // Close inherited file descriptors in child (except stdin/stdout/stderr)
+    if (DIR* d = opendir("/proc/self/fd")) {
+        int dir_fd = dirfd(d);
+        struct dirent* entry;
+        while ((entry = readdir(d)) != nullptr) {
+            int fd = atoi(entry->d_name);
+            if (fd > STDERR_FILENO && fd != dir_fd) {
+                close(fd);
+            }
+        }
+        closedir(d);
     }
 
     std::vector<char*> argv;

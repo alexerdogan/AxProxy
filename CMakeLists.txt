@@ -18,11 +18,19 @@ add_library(axproxy_core
     src/provider_catalog.cpp
     src/config_composer.cpp
     src/auth_command_runner.cpp
+    src/runtime_context.cpp
 )
 
 target_include_directories(axproxy_core PUBLIC include third_party)
+target_compile_options(axproxy_core PRIVATE -Wall -Wextra -Wpedantic)
 find_package(CURL REQUIRED)
 target_link_libraries(axproxy_core PUBLIC CURL::libcurl)
+
+option(ENABLE_SANITIZERS "Enable ASan+UBSan" OFF)
+if(ENABLE_SANITIZERS)
+    target_compile_options(axproxy_core PUBLIC -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(axproxy_core PUBLIC -fsanitize=address,undefined)
+endif()
 
 add_executable(axproxy
     src/main.cpp
@@ -60,6 +68,10 @@ add_executable(test_backend_probe tests/test_backend_probe.cpp)
 target_link_libraries(test_backend_probe PRIVATE axproxy_core)
 add_test(NAME test_backend_probe COMMAND test_backend_probe)
 
+add_executable(test_http_and_utils tests/test_http_and_utils.cpp)
+target_link_libraries(test_http_and_utils PRIVATE axproxy_core)
+add_test(NAME test_http_and_utils COMMAND test_http_and_utils)
+
 add_executable(test_all_runner tests/test_all_runner.cpp)
 add_dependencies(test_all_runner
     test_config_store
@@ -69,6 +81,7 @@ add_dependencies(test_all_runner
     test_config_composer_validation
     test_auth_command_runner
     test_backend_probe
+    test_http_and_utils
 )
 add_test(NAME test_all_runner COMMAND test_all_runner)
 set_tests_properties(test_all_runner PROPERTIES WORKING_DIRECTORY ${CMAKE_BINARY_DIR})

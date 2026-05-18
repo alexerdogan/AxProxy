@@ -1,14 +1,12 @@
 #include "axproxy/thinking_proxy_logic.hpp"
 
 #include "axproxy/model_alias_mapper.hpp"
+#include "axproxy/string_utils.hpp"
 #include "axproxy/thinking_transformer.hpp"
 
+#include <nlohmann/json.hpp>
+
 namespace axproxy {
-namespace {
-bool starts_with(const std::string& value, const std::string& prefix) {
-    return value.rfind(prefix, 0) == 0;
-}
-} // namespace
 
 RewriteResult ThinkingProxyLogic::rewrite_request(
     const std::string& method,
@@ -39,21 +37,30 @@ RewriteResult ThinkingProxyLogic::rewrite_request(
     }
 
     if (method == "POST" && !result.body.empty()) {
-        auto alias = ModelAliasMapper::rewrite_model_if_alias(result.body);
-        result.body = alias.body;
+        nlohmann::json j;
+        try {
+            j = nlohmann::json::parse(result.body);
+        } catch (...) {
+            result.target = ForwardTarget::Backend;
+            return result;
+        }
+
+        auto alias = ModelAliasMapper::rewrite_model_if_alias(j);
         result.matched_alias = alias.matched_alias;
 
-        auto thinking = ThinkingTransformer::transform(result.body);
-        result.body = thinking.body;
+        auto thinking = ThinkingTransformer::transform(j);
         result.thinking_enabled = thinking.thinking_enabled;
 
-        result.body = ThinkingTransformer::strip_cache_control(result.body);
-    }
+        ThinkingTransformer::strip_cache_control(j);
 
-    if (vercel_config.is_active() && method == "POST" && ThinkingTransformer::is_claude_model_request(result.body) && !result.matched_alias) {
-        result.target = ForwardTarget::Vercel;
-        result.path = "/v1/messages";
-        return result;
+        if (vercel_config.is_active() && ThinkingTransformer::is_claude_model(j) && !result.matched_alias) {
+            result.body = j.dump();
+            result.target = ForwardTarget::Vercel;
+            result.path = "/v1/messages";
+            return result;
+        }
+
+        result.body = j.dump();
     }
 
     result.target = ForwardTarget::Backend;

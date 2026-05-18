@@ -3,8 +3,23 @@
 
 #include <filesystem>
 #include <fstream>
+#include <random>
 
 namespace axproxy {
+
+std::string ConfigStore::generate_local_api_key() {
+    static constexpr char alphabet[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    std::random_device rd;
+    std::mt19937 gen(rd());
+    std::uniform_int_distribution<size_t> dist(0, sizeof(alphabet) - 2);
+
+    std::string key = "axp_";
+    key.reserve(36);
+    for (int i = 0; i < 32; ++i) {
+        key.push_back(alphabet[dist(gen)]);
+    }
+    return key;
+}
 
 bool ConfigStore::load() {
     values_.clear();

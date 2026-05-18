@@ -1,8 +1,8 @@
 #pragma once
 
-#include <filesystem>
 #include <cstdlib>
-#include <stdexcept>
+#include <filesystem>
+#include <iostream>
 #include <string>
 #include <system_error>
 
@@ -10,9 +10,15 @@ namespace axproxy {
 
 inline std::filesystem::path home_dir() {
     if (const char* home = std::getenv("HOME"); home && std::string(home).size() > 0) {
-        return std::filesystem::path(home);
+        auto p = std::filesystem::path(home);
+        if (p.is_absolute()) return p;
     }
-    throw std::runtime_error("HOME environment variable is not set");
+    if (const char* pw_dir = std::getenv("USERPROFILE"); pw_dir && std::string(pw_dir).size() > 0) {
+        auto p = std::filesystem::path(pw_dir);
+        if (p.is_absolute()) return p;
+    }
+    std::cerr << "fatal: HOME environment variable is not set or not absolute\n";
+    std::exit(1);
 }
 
 inline std::filesystem::path state_dir() {

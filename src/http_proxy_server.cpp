@@ -11,36 +11,35 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <functional>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace axproxy {
 namespace {
 constexpr int kBacklog = 64;
 constexpr size_t kReadChunk = 16384;
+constexpr int kClientTimeoutSec = 30;
 constexpr const char* kInterleavedThinkingBeta = "interleaved-thinking-2025-05-14";
 constexpr const char* kVercelHost = "ai-gateway.vercel.sh";
 constexpr const char* kAnthropicVersion = "2023-06-01";
+
+struct SocketGuard {
+    int fd = -1;
+    explicit SocketGuard(int fd) : fd(fd) {}
+    ~SocketGuard() { if (fd >= 0) ::close(fd); }
+    SocketGuard(const SocketGuard&) = delete;
+    SocketGuard& operator=(const SocketGuard&) = delete;
+    int release() { int f = fd; fd = -1; return f; }
+};
 
 std::string lowercase(const std::string& s) {
     std::string out = s;
     std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return out;
-}
-
-std::optional<std::string> get_header_value(
-    const std::vector<std::pair<std::string, std::string>>& headers,
-    const std::string& name
-) {
-    const auto target = lowercase(name);
-    for (const auto& [k, v] : headers) {
-        if (lowercase(k) == target) {
-            return v;
-        }
-    }
-    return std::nullopt;
 }
 
 bool starts_with(const std::string& s, const std::string& prefix) {
@@ -70,6 +69,7 @@ std::string reason_phrase(int status) {
         case 401: return "Unauthorized";
         case 403: return "Forbidden";
         case 404: return "Not Found";
+        case 411: return "Length Required";
         case 500: return "Internal Server Error";
         case 502: return "Bad Gateway";
         default: return "Unknown";
@@ -167,6 +167,13 @@ void append_anthropic_beta(
     out_headers.emplace_back("anthropic-beta", kInterleavedThinkingBeta);
 }
 
+void set_client_timeout(int fd) {
+    timeval tv{};
+    tv.tv_sec = kClientTimeoutSec;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+}
+
 } // namespace
 
 HttpProxyServer::HttpProxyServer(uint16_t listen_port, uint16_t backend_port, VercelGatewayConfig vercel_config)
@@ -174,40 +181,44 @@ HttpProxyServer::HttpProxyServer(uint16_t listen_port, uint16_t backend_port, Ve
     curl_global_init(CURL_GLOBAL_DEFAULT);
 }
 
+HttpProxyServer::~HttpProxyServer() {
+    curl_global_cleanup();
+}
+
 int HttpProxyServer::run(const std::atomic<bool>& running) const {
-    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (server_fd < 0) {
+    SocketGuard server_guard(socket(AF_INET, SOCK_STREAM, 0));
+    if (server_guard.fd < 0) {
         return 1;
     }
 
     int yes = 1;
-    setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+    setsockopt(server_guard.fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(listen_port_);
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-    if (bind(server_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        close(server_fd);
+    if (bind(server_guard.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
         return 1;
     }
 
-    if (listen(server_fd, kBacklog) < 0) {
-        close(server_fd);
+    if (listen(server_guard.fd, kBacklog) < 0) {
         return 1;
     }
+
+    std::atomic<int> active_workers{0};
 
     while (running.load()) {
         fd_set rfds;
         FD_ZERO(&rfds);
-        FD_SET(server_fd, &rfds);
+        FD_SET(server_guard.fd, &rfds);
 
         timeval tv{};
         tv.tv_sec = 1;
         tv.tv_usec = 0;
 
-        const int ready = select(server_fd + 1, &rfds, nullptr, nullptr, &tv);
+        const int ready = select(server_guard.fd + 1, &rfds, nullptr, nullptr, &tv);
         if (ready < 0) {
             if (errno == EINTR) {
                 continue;
@@ -218,16 +229,25 @@ int HttpProxyServer::run(const std::atomic<bool>& running) const {
             continue;
         }
 
-        int client_fd = accept(server_fd, nullptr, nullptr);
+        int client_fd = accept(server_guard.fd, nullptr, nullptr);
         if (client_fd < 0) {
             continue;
         }
 
-        handle_client(client_fd);
-        close(client_fd);
+        set_client_timeout(client_fd);
+
+        active_workers.fetch_add(1);
+        std::thread([this, client_fd, &active_workers]() {
+            handle_client(client_fd);
+            close(client_fd);
+            active_workers.fetch_sub(1);
+        }).detach();
     }
 
-    close(server_fd);
+    while (active_workers.load() > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+
     return 0;
 }
 
@@ -246,13 +266,22 @@ int HttpProxyServer::handle_client(int client_fd) const {
         return 1;
     }
 
+    for (const auto& [k, v] : request.headers) {
+        if (lowercase(k) == "transfer-encoding") {
+            const auto response = build_http_response(411, {{"Content-Type", "text/plain"}}, "Length Required");
+            send_all(client_fd, response.data(), response.size());
+            return 1;
+        }
+    }
+
     const auto rewritten = ThinkingProxyLogic::rewrite_request(request.method, request.path, request.body, vercel_config_);
 
     std::string response;
     switch (rewritten.target) {
         case ForwardTarget::Redirect:
             response = send_redirect_response(rewritten.redirect_location);
-            break;
+            send_all(client_fd, response.data(), response.size());
+            return 0;
         case ForwardTarget::Amp:
             response = forward_amp(request, rewritten);
             break;
@@ -261,8 +290,12 @@ int HttpProxyServer::handle_client(int client_fd) const {
             break;
         case ForwardTarget::Backend:
         default:
-            response = forward_backend(request, rewritten, true);
-            break;
+            if (stream_backend(client_fd, request, rewritten, true)) {
+                return 0;
+            }
+            response = send_error_response(502, "Bad Gateway");
+            send_all(client_fd, response.data(), response.size());
+            return 1;
     }
 
     if (response.empty()) {
@@ -387,9 +420,45 @@ std::string HttpProxyServer::send_error_response(int status_code, const std::str
     return build_http_response(status_code, {{"Content-Type", "text/plain"}}, message);
 }
 
+std::vector<std::pair<std::string, std::string>> HttpProxyServer::parse_curl_response_headers(
+    const std::vector<std::string>& raw_headers,
+    const std::function<std::string(std::string)>& line_rewriter
+) {
+    std::vector<std::pair<std::string, std::string>> out;
+    for (auto line : raw_headers) {
+        if (line_rewriter) {
+            line = line_rewriter(std::move(line));
+        }
+        if (line == "\r\n" || starts_with(lowercase(line), "http/")) {
+            continue;
+        }
+        if (!line.empty() && line.back() == '\n') {
+            line.pop_back();
+        }
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        const auto sep = line.find(':');
+        if (sep == std::string::npos) {
+            continue;
+        }
+        const auto name = line.substr(0, sep);
+        auto value = line.substr(sep + 1);
+        while (!value.empty() && value.front() == ' ') {
+            value.erase(value.begin());
+        }
+        const auto lower_name = lowercase(name);
+        if (lower_name == "content-length" || lower_name == "connection" || lower_name == "transfer-encoding") {
+            continue;
+        }
+        out.emplace_back(name, value);
+    }
+    return out;
+}
+
 std::string HttpProxyServer::forward_backend(const HttpRequest& request, const RewriteResult& rewritten, bool retry_with_api_prefix) const {
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0) {
+    SocketGuard sock(socket(AF_INET, SOCK_STREAM, 0));
+    if (sock.fd < 0) {
         return {};
     }
 
@@ -398,8 +467,7 @@ std::string HttpProxyServer::forward_backend(const HttpRequest& request, const R
     addr.sin_port = htons(backend_port_);
     inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
 
-    if (connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        close(sock);
+    if (connect(sock.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
         return {};
     }
 
@@ -430,15 +498,14 @@ std::string HttpProxyServer::forward_backend(const HttpRequest& request, const R
     req << rewritten.body;
 
     const auto req_s = req.str();
-    if (send_all(sock, req_s.data(), req_s.size()) < 0) {
-        close(sock);
+    if (send_all(sock.fd, req_s.data(), req_s.size()) < 0) {
         return {};
     }
 
     std::string response;
     std::vector<char> buf(kReadChunk);
     while (true) {
-        const auto n = recv(sock, buf.data(), buf.size(), 0);
+        const auto n = recv(sock.fd, buf.data(), buf.size(), 0);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -450,7 +517,6 @@ std::string HttpProxyServer::forward_backend(const HttpRequest& request, const R
         }
         response.append(buf.data(), static_cast<size_t>(n));
     }
-    close(sock);
 
     if (retry_with_api_prefix) {
         const bool is_404 = response.find("HTTP/1.1 404") != std::string::npos || response.find("HTTP/1.0 404") != std::string::npos || response.find("404 page not found") != std::string::npos;
@@ -461,7 +527,76 @@ std::string HttpProxyServer::forward_backend(const HttpRequest& request, const R
         }
     }
 
+    if (!response.empty() && !starts_with(response, "HTTP/1.")) {
+        return {};
+    }
+
     return response;
+}
+
+bool HttpProxyServer::stream_backend(int client_fd, const HttpRequest& request, const RewriteResult& rewritten, bool retry_with_api_prefix) const {
+    SocketGuard sock(socket(AF_INET, SOCK_STREAM, 0));
+    if (sock.fd < 0) return false;
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(backend_port_);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+
+    if (connect(sock.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) return false;
+
+    std::optional<std::string> existing_beta;
+    std::vector<std::pair<std::string, std::string>> out_headers;
+    for (const auto& [k, v] : request.headers) {
+        const auto lower = lowercase(k);
+        if (lower == "content-length" || lower == "host" || lower == "transfer-encoding" || lower == "connection") continue;
+        if (lower == "anthropic-beta") { existing_beta = v; continue; }
+        out_headers.emplace_back(k, v);
+    }
+    append_anthropic_beta(out_headers, existing_beta, rewritten.thinking_enabled);
+    out_headers.emplace_back("Host", "127.0.0.1:" + std::to_string(backend_port_));
+    out_headers.emplace_back("Connection", "close");
+
+    std::ostringstream req;
+    req << request.method << " " << rewritten.path << " " << request.version << "\r\n";
+    for (const auto& [k, v] : out_headers) req << k << ": " << v << "\r\n";
+    req << "Content-Length: " << rewritten.body.size() << "\r\n\r\n";
+    req << rewritten.body;
+    const auto req_s = req.str();
+    if (send_all(sock.fd, req_s.data(), req_s.size()) < 0) return false;
+
+    std::vector<char> buf(kReadChunk);
+    const ssize_t first_n = recv(sock.fd, buf.data(), buf.size(), 0);
+    if (first_n <= 0) return false;
+
+    std::string first_chunk(buf.data(), static_cast<size_t>(first_n));
+
+    if (retry_with_api_prefix) {
+        const bool is_404 = first_chunk.find("HTTP/1.1 404") != std::string::npos ||
+                            first_chunk.find("HTTP/1.0 404") != std::string::npos ||
+                            first_chunk.find("404 page not found") != std::string::npos;
+        if (is_404 && !starts_with(rewritten.path, "/api/") && !starts_with(rewritten.path, "/v1/")) {
+            RewriteResult retry = rewritten;
+            retry.path = "/api" + rewritten.path;
+            return stream_backend(client_fd, request, retry, false);
+        }
+    }
+
+    if (!starts_with(first_chunk, "HTTP/1.")) return false;
+
+    if (send_all(client_fd, first_chunk.data(), first_chunk.size()) < 0) return false;
+
+    while (true) {
+        const ssize_t n = recv(sock.fd, buf.data(), buf.size(), 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        if (send_all(client_fd, buf.data(), static_cast<size_t>(n)) < 0) break;
+    }
+
+    return true;
 }
 
 std::string HttpProxyServer::forward_amp(const HttpRequest& request, const RewriteResult& rewritten) const {
@@ -474,7 +609,6 @@ std::string HttpProxyServer::forward_amp(const HttpRequest& request, const Rewri
     std::vector<std::string> raw_headers;
     struct curl_slist* header_list = nullptr;
 
-    std::optional<std::string> existing_beta;
     for (const auto& [k, v] : request.headers) {
         const auto lower = lowercase(k);
         if (lower == "host" || lower == "content-length" || lower == "connection" || lower == "transfer-encoding") {
@@ -506,33 +640,7 @@ std::string HttpProxyServer::forward_amp(const HttpRequest& request, const Rewri
         return {};
     }
 
-    std::vector<std::pair<std::string, std::string>> out_headers;
-    for (auto line : raw_headers) {
-        line = rewrite_amp_header_line(line);
-        if (line == "\r\n" || starts_with(lowercase(line), "http/")) {
-            continue;
-        }
-        if (!line.empty() && line.back() == '\n') {
-            line.pop_back();
-        }
-        if (!line.empty() && line.back() == '\r') {
-            line.pop_back();
-        }
-        const auto sep = line.find(':');
-        if (sep == std::string::npos) {
-            continue;
-        }
-        const auto name = line.substr(0, sep);
-        auto value = line.substr(sep + 1);
-        while (!value.empty() && value.front() == ' ') {
-            value.erase(value.begin());
-        }
-        if (lowercase(name) == "content-length" || lowercase(name) == "connection" || lowercase(name) == "transfer-encoding") {
-            continue;
-        }
-        out_headers.emplace_back(name, value);
-    }
-
+    auto out_headers = parse_curl_response_headers(raw_headers, rewrite_amp_header_line);
     return build_http_response(static_cast<int>(status), out_headers, body);
 }
 
@@ -592,32 +700,7 @@ std::string HttpProxyServer::forward_vercel(const HttpRequest& request, const Re
         return {};
     }
 
-    std::vector<std::pair<std::string, std::string>> out_headers;
-    for (auto line : raw_headers) {
-        if (line == "\r\n" || starts_with(lowercase(line), "http/")) {
-            continue;
-        }
-        if (!line.empty() && line.back() == '\n') {
-            line.pop_back();
-        }
-        if (!line.empty() && line.back() == '\r') {
-            line.pop_back();
-        }
-        const auto sep = line.find(':');
-        if (sep == std::string::npos) {
-            continue;
-        }
-        const auto name = line.substr(0, sep);
-        auto value = line.substr(sep + 1);
-        while (!value.empty() && value.front() == ' ') {
-            value.erase(value.begin());
-        }
-        if (lowercase(name) == "content-length" || lowercase(name) == "connection" || lowercase(name) == "transfer-encoding") {
-            continue;
-        }
-        out_headers.emplace_back(name, value);
-    }
-
+    auto out_headers = parse_curl_response_headers(raw_headers);
     return build_http_response(static_cast<int>(status), out_headers, body);
 }
 

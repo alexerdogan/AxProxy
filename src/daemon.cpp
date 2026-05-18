@@ -7,6 +7,7 @@
 #include "axproxy/paths.hpp"
 #include "axproxy/process_manager.hpp"
 #include "axproxy/provider_catalog.hpp"
+#include "axproxy/string_utils.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -19,27 +20,14 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 
 namespace axproxy {
 
 namespace {
-Daemon* g_daemon = nullptr;
-
-std::string generate_local_api_key() {
-    static constexpr char alphabet[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    std::uniform_int_distribution<size_t> dist(0, sizeof(alphabet) - 2);
-
-    std::string key = "axp_";
-    key.reserve(36);
-    for (int i = 0; i < 32; ++i) {
-        key.push_back(alphabet[dist(gen)]);
-    }
-    return key;
-}
+std::atomic<Daemon*> g_daemon{nullptr};
 
 std::string fingerprint_secret(const std::string& secret) {
     if (secret.empty()) {
@@ -50,15 +38,16 @@ std::string fingerprint_secret(const std::string& secret) {
 }
 
 void signal_handler(int signal) {
-    if (g_daemon) {
-        g_daemon->handle_signal(signal);
+    Daemon* d = g_daemon.load(std::memory_order_acquire);
+    if (d) {
+        d->handle_signal(signal);
     }
 }
 } // namespace
 
 int Daemon::run_foreground() {
     ensure_runtime_dirs();
-    g_daemon = this;
+    g_daemon.store(this, std::memory_order_release);
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
 
@@ -83,7 +72,7 @@ int Daemon::run_foreground() {
 
         if (backend_pid > 0 && pm.is_running(backend_pid)) {
             pm.terminate(backend_pid);
-            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            waitpid(backend_pid, nullptr, 0);
         }
         backend_pid = -1;
         active_proxy.reset();
@@ -93,21 +82,8 @@ int Daemon::run_foreground() {
         ConfigStore config;
         config.load();
 
-        const int listen_port = load_port(config, "proxy.port", 8317);
-        const int backend_port = load_port(config, "backend.port", 8318);
-        const bool vercel_enabled = load_bool(config, "vercel.enabled", false);
-        const std::string vercel_api_key = load_string(config, "vercel.api_key", "");
-        const auto probe_config = load_probe_config(config);
-
-        AuthStore auth_store;
-        auth_store.load();
-
-        const std::vector<std::string> disabled_oauth_keys = split_csv(load_string(config, "provider.disabled_oauth", ""));
-        const std::vector<std::string> disabled_custom_provider_ids = split_csv(load_string(config, "provider.disabled_custom", ""));
-
         const std::string configured_base_config = load_string(config, "config.base", "");
         const std::string base_config = configured_base_config.empty() ? base_config_path().string() : configured_base_config;
-
         const std::string configured_user_config = load_string(config, "config.user", "");
         std::optional<std::string> user_config_path;
         if (!configured_user_config.empty()) {
@@ -119,9 +95,34 @@ int Daemon::run_foreground() {
             }
         }
 
+        const bool backend_dead = backend_pid > 0 && !pm.is_running(backend_pid);
+        const bool files_changed = config_files_changed(base_config, user_config_path);
+
+        if (!backend_dead && !files_changed && !applied_fingerprint.empty()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            continue;
+        }
+
+        last_runtime_mtime_ = safe_mtime(runtime_config_path());
+        last_auth_mtime_ = safe_mtime(auth_db_path());
+        last_base_mtime_ = safe_mtime(base_config);
+        last_user_mtime_ = user_config_path.has_value() ? safe_mtime(*user_config_path) : file_time{};
+
+        const int listen_port = load_port(config, "proxy.port", 8317);
+        const int backend_port = load_port(config, "backend.port", 8318);
+        const bool vercel_enabled = load_bool(config, "vercel.enabled", false);
+        const std::string vercel_api_key = load_string(config, "vercel.api_key", "");
+        const auto probe_config = load_probe_config(config);
+
+        AuthStore auth_store;
+        auth_store.load();
+
+        const std::vector<std::string> disabled_oauth_keys = axproxy::split_csv(load_string(config, "provider.disabled_oauth", ""));
+        const std::vector<std::string> disabled_custom_provider_ids = axproxy::split_csv(load_string(config, "provider.disabled_custom", ""));
+
         auto local_client_api_key = load_string(config, "proxy.local_api_key", "");
         if (local_client_api_key.empty()) {
-            local_client_api_key = generate_local_api_key();
+            local_client_api_key = ConfigStore::generate_local_api_key();
             config.set("proxy.local_api_key", local_client_api_key);
             if (!config.save()) {
                 log << "warning: failed to persist proxy.local_api_key to runtime config\n";
@@ -201,7 +202,6 @@ int Daemon::run_foreground() {
             (probe_config.require_version ? "1" : "0") + "|" + probe_config.version_header + "|" +
             auth_fingerprint;
 
-        const bool backend_dead = backend_pid > 0 && !pm.is_running(backend_pid);
         if (backend_dead) {
             log << "backend died; restarting cycle\n";
             applied_fingerprint.clear();
@@ -332,27 +332,6 @@ std::vector<std::string> Daemon::split_args(const std::string& raw) const {
     return out;
 }
 
-std::vector<std::string> Daemon::split_csv(const std::string& raw) const {
-    std::vector<std::string> out;
-    std::string item;
-    std::stringstream ss(raw);
-
-    while (std::getline(ss, item, ',')) {
-        auto t = item;
-        while (!t.empty() && std::isspace(static_cast<unsigned char>(t.front()))) {
-            t.erase(t.begin());
-        }
-        while (!t.empty() && std::isspace(static_cast<unsigned char>(t.back()))) {
-            t.pop_back();
-        }
-        if (!t.empty()) {
-            out.push_back(t);
-        }
-    }
-
-    return out;
-}
-
 std::string Daemon::join_args_for_log(const std::vector<std::string>& args) const {
     std::ostringstream out;
     for (size_t i = 0; i < args.size(); ++i) {
@@ -449,6 +428,30 @@ bool Daemon::wait_for_backend_ready(pid_t pid, uint16_t backend_port, const Back
 
 void Daemon::handle_signal(int) {
     running_.store(false);
+}
+
+Daemon::file_time Daemon::safe_mtime(const std::filesystem::path& path) {
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
+        return file_time{};
+    }
+    auto t = std::filesystem::last_write_time(path, ec);
+    if (ec) {
+        return file_time{};
+    }
+    return t;
+}
+
+bool Daemon::config_files_changed(const std::string& base_config, const std::optional<std::string>& user_config) const {
+    auto runtime_mt = safe_mtime(runtime_config_path());
+    auto auth_mt = safe_mtime(auth_db_path());
+    auto base_mt = safe_mtime(base_config);
+    auto user_mt = user_config.has_value() ? safe_mtime(*user_config) : file_time{};
+
+    return runtime_mt != last_runtime_mtime_ ||
+           auth_mt != last_auth_mtime_ ||
+           base_mt != last_base_mtime_ ||
+           user_mt != last_user_mtime_;
 }
 
 } // namespace axproxy
