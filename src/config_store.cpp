@@ -81,7 +81,7 @@ std::string ConfigStore::get(const std::string& key, const std::string& fallback
     return it->second;
 }
 
-std::unordered_map<std::string, std::string> ConfigStore::all() const {
+const std::unordered_map<std::string, std::string>& ConfigStore::all() const {
     return values_;
 }
 
