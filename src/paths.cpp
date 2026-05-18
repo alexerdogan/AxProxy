@@ -1,7 +1,7 @@
 #include "axproxy/paths.hpp"
 
 #include <cstdlib>
-#include <iostream>
+#include <stdexcept>
 #include <system_error>
 
 namespace axproxy {
@@ -25,8 +25,7 @@ std::filesystem::path home_dir() {
         auto p = std::filesystem::path(home);
         if (p.is_absolute()) return p;
     }
-    std::cerr << "fatal: HOME environment variable is not set or not absolute\n";
-    std::exit(1);
+    throw std::runtime_error("fatal: HOME environment variable is not set or not absolute");
 }
 
 std::filesystem::path state_dir()             { return home_dir() / ".local" / "state" / "axproxy"; }

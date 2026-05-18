@@ -8,10 +8,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <csignal>
 #include <filesystem>
 #include <fstream>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -27,8 +27,13 @@ std::atomic<Daemon*> g_daemon{nullptr};
 
 std::string fingerprint_secret(const std::string& secret) {
     if (secret.empty()) return "0";
-    const auto digest = std::hash<std::string>{}(secret);
-    return std::to_string(secret.size()) + ":" + std::to_string(digest);
+    // FNV-1a 64-bit for deterministic, low-collision fingerprinting
+    uint64_t hash = 14695981039346656037ULL;
+    for (unsigned char c : secret) {
+        hash ^= c;
+        hash *= 1099511628211ULL;
+    }
+    return std::to_string(secret.size()) + ":" + std::to_string(hash);
 }
 
 void signal_handler(int signal) {
@@ -153,7 +158,8 @@ int Daemon::run_foreground() {
             active_proxy = std::make_shared<HttpProxyServer>(
                 static_cast<uint16_t>(ctx.proxy_port),
                 static_cast<uint16_t>(ctx.backend_port),
-                vercel_config);
+                vercel_config,
+                ctx.local_client_api_keys);
             proxy_cycle_running.store(true);
             auto proxy_ref = active_proxy;
             proxy_thread = std::thread([proxy_ref, &proxy_cycle_running]() {

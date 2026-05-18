@@ -9,6 +9,7 @@
 
 #include <arpa/inet.h>
 #include <cerrno>
+#include <memory>
 #include <netinet/in.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -20,6 +21,7 @@ namespace axproxy {
 namespace {
 constexpr int kBacklog = 64;
 constexpr int kClientTimeoutSec = 30;
+constexpr int kMaxConcurrentWorkers = 256;
 
 void set_client_timeout(int fd) {
     timeval tv{};
@@ -29,8 +31,10 @@ void set_client_timeout(int fd) {
 }
 } // namespace
 
-HttpProxyServer::HttpProxyServer(uint16_t listen_port, uint16_t backend_port, VercelGatewayConfig vercel_config)
-    : listen_port_(listen_port), vercel_config_(std::move(vercel_config)) {
+HttpProxyServer::HttpProxyServer(uint16_t listen_port, uint16_t backend_port,
+                                 VercelGatewayConfig vercel_config,
+                                 std::vector<std::string> api_keys)
+    : listen_port_(listen_port), vercel_config_(std::move(vercel_config)), api_keys_(std::move(api_keys)) {
     forwarders_[static_cast<size_t>(ForwardTarget::Backend)] = std::make_unique<BackendForwarder>(backend_port);
     forwarders_[static_cast<size_t>(ForwardTarget::Amp)] = std::make_unique<AmpForwarder>();
     if (vercel_config_.is_active()) {
@@ -55,7 +59,7 @@ int HttpProxyServer::run(const std::atomic<bool>& running) const {
     if (bind(server_guard.fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) return 1;
     if (listen(server_guard.fd, kBacklog) < 0) return 1;
 
-    std::atomic<int> active_workers{0};
+    auto active_workers = std::make_shared<std::atomic<int>>(0);
 
     while (running.load()) {
         fd_set rfds;
@@ -67,24 +71,55 @@ int HttpProxyServer::run(const std::atomic<bool>& running) const {
         if (ready < 0) { if (errno == EINTR) continue; break; }
         if (ready == 0) continue;
 
+        if (active_workers->load() >= kMaxConcurrentWorkers) {
+            int discard_fd = accept(server_guard.fd, nullptr, nullptr);
+            if (discard_fd >= 0) {
+                auto resp = build_http_response(503, {{"Content-Type", "text/plain"}}, "Service Unavailable");
+                send_all(discard_fd, resp.data(), resp.size());
+                close(discard_fd);
+            }
+            continue;
+        }
+
         int client_fd = accept(server_guard.fd, nullptr, nullptr);
         if (client_fd < 0) continue;
 
         set_client_timeout(client_fd);
-        active_workers.fetch_add(1);
-        std::thread([this, client_fd, &active_workers]() {
+        active_workers->fetch_add(1);
+        auto workers_ref = active_workers;
+        std::thread([this, client_fd, workers_ref]() {
             try {
                 handle_client(client_fd);
             } catch (...) {}
             close(client_fd);
-            active_workers.fetch_sub(1);
+            workers_ref->fetch_sub(1);
         }).detach();
     }
 
-    while (active_workers.load() > 0) {
+    while (active_workers->load() > 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     return 0;
+}
+
+bool HttpProxyServer::authenticate(const HttpRequest& request) const {
+    if (api_keys_.empty()) return true;
+
+    for (const auto& [k, v] : request.headers) {
+        const auto lower = lowercase(k);
+        if (lower == "x-api-key") {
+            for (const auto& key : api_keys_) {
+                if (v == key) return true;
+            }
+        }
+        if (lower == "authorization" && starts_with(v, "Bearer ")) {
+            auto token = v.substr(7);
+            for (const auto& key : api_keys_) {
+                if (token == key) return true;
+            }
+        }
+    }
+    return false;
 }
 
 int HttpProxyServer::handle_client(int client_fd) const {
@@ -98,6 +133,12 @@ int HttpProxyServer::handle_client(int client_fd) const {
     HttpRequest request;
     if (!HttpRequestParser::parse(raw_request, request)) {
         auto resp = build_http_response(400, {{"Content-Type", "text/plain"}}, "Invalid request");
+        send_all(client_fd, resp.data(), resp.size());
+        return 1;
+    }
+
+    if (!authenticate(request)) {
+        auto resp = build_http_response(401, {{"Content-Type", "text/plain"}}, "Unauthorized");
         send_all(client_fd, resp.data(), resp.size());
         return 1;
     }

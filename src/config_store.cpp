@@ -2,22 +2,29 @@
 #include "axproxy/paths.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
-#include <random>
+#include <vector>
 
 namespace axproxy {
 
 std::string ConfigStore::generate_local_api_key() {
     static constexpr char alphabet[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    std::uniform_int_distribution<size_t> dist(0, sizeof(alphabet) - 2);
+    constexpr size_t alphabet_len = sizeof(alphabet) - 1;
+
+    unsigned char entropy[32];
+    FILE* urandom = std::fopen("/dev/urandom", "rb");
+    if (!urandom || std::fread(entropy, 1, sizeof(entropy), urandom) != sizeof(entropy)) {
+        if (urandom) std::fclose(urandom);
+        return {};
+    }
+    std::fclose(urandom);
 
     std::string key = "axp_";
     key.reserve(36);
     for (int i = 0; i < 32; ++i) {
-        key.push_back(alphabet[dist(gen)]);
+        key.push_back(alphabet[entropy[i] % alphabet_len]);
     }
     return key;
 }

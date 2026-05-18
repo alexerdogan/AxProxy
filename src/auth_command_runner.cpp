@@ -83,7 +83,7 @@ int AuthCommandRunner::run(const std::string& executable, const std::string& con
         }
     };
 
-    if (pipe(stdin_pipe) != 0 || pipe(stdout_pipe) != 0 || pipe(stderr_pipe) != 0) {
+    if (pipe2(stdin_pipe, O_CLOEXEC) != 0 || pipe2(stdout_pipe, O_CLOEXEC) != 0 || pipe2(stderr_pipe, O_CLOEXEC) != 0) {
         close_pipes();
         message = "failed to create auth pipes";
         return 1;
@@ -107,11 +107,19 @@ int AuthCommandRunner::run(const std::string& executable, const std::string& con
         close(stderr_pipe[0]); close(stderr_pipe[1]);
 
         auto args = build_arguments(config_path, request);
-        std::vector<char*> argv;
-        argv.reserve(args.size() + 2);
-        argv.push_back(const_cast<char*>(executable.c_str()));
+        std::vector<std::vector<char>> arg_bufs;
+        arg_bufs.reserve(args.size() + 1);
+        arg_bufs.emplace_back(executable.begin(), executable.end());
+        arg_bufs.back().push_back('\0');
         for (auto& arg : args) {
-            argv.push_back(const_cast<char*>(arg.c_str()));
+            arg_bufs.emplace_back(arg.begin(), arg.end());
+            arg_bufs.back().push_back('\0');
+        }
+
+        std::vector<char*> argv;
+        argv.reserve(arg_bufs.size() + 1);
+        for (auto& buf : arg_bufs) {
+            argv.push_back(buf.data());
         }
         argv.push_back(nullptr);
 

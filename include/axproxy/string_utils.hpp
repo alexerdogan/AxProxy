@@ -4,20 +4,23 @@
 #include <cctype>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace axproxy {
 
-inline bool starts_with(const std::string& value, const std::string& prefix) {
-    return value.rfind(prefix, 0) == 0;
+inline bool starts_with(std::string_view value, std::string_view prefix) {
+    return value.starts_with(prefix);
 }
 
-inline bool ends_with(const std::string& value, const std::string& suffix) {
-    return value.size() >= suffix.size() && value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
+inline bool ends_with(std::string_view value, std::string_view suffix) {
+    return value.ends_with(suffix);
 }
 
 inline std::string trim(std::string value) {
-    while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) value.erase(value.begin());
+    size_t start = 0;
+    while (start < value.size() && std::isspace(static_cast<unsigned char>(value[start]))) ++start;
+    if (start > 0) value.erase(0, start);
     while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) value.pop_back();
     return value;
 }

@@ -1,6 +1,7 @@
 #include "axproxy/http_utils.hpp"
 #include "axproxy/string_utils.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <sstream>
 #include <sys/socket.h>
@@ -101,6 +102,8 @@ std::vector<std::pair<std::string, std::string>> parse_curl_response_headers(
         auto name = line.substr(0, sep);
         auto value = line.substr(sep + 1);
         while (!value.empty() && value.front() == ' ') value.erase(value.begin());
+        // Sanitize header values: strip embedded CR/LF to prevent response splitting
+        value.erase(std::remove_if(value.begin(), value.end(), [](char c) { return c == '\r' || c == '\n'; }), value.end());
         const auto ln = lowercase(name);
         if (ln == "content-length" || ln == "connection" || ln == "transfer-encoding") continue;
         out.emplace_back(name, value);
