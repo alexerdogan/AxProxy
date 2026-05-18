@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(axproxy_core
+    src/paths.cpp
     src/process_manager.cpp
     src/config_store.cpp
     src/auth_store.cpp
@@ -14,11 +15,17 @@ add_library(axproxy_core
     src/model_alias_mapper.cpp
     src/thinking_transformer.cpp
     src/thinking_proxy_logic.cpp
+    src/http_utils.cpp
+    src/http_request_parser.cpp
+    src/backend_forwarder.cpp
+    src/amp_forwarder.cpp
+    src/vercel_forwarder.cpp
     src/http_proxy_server.cpp
     src/provider_catalog.cpp
     src/config_composer.cpp
     src/auth_command_runner.cpp
     src/runtime_context.cpp
+    src/cli_commands.cpp
 )
 
 target_include_directories(axproxy_core PUBLIC include third_party)
