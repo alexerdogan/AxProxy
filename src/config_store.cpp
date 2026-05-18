@@ -1,6 +1,7 @@
 #include "axproxy/config_store.hpp"
 #include "axproxy/paths.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -54,8 +55,13 @@ bool ConfigStore::save() const {
         return false;
     }
 
-    for (const auto& [k, v] : values_) {
-        out << k << "=" << v << "\n";
+    std::vector<std::string> keys;
+    keys.reserve(values_.size());
+    for (const auto& [k, _] : values_) keys.push_back(k);
+    std::sort(keys.begin(), keys.end());
+
+    for (const auto& k : keys) {
+        out << k << "=" << values_.at(k) << "\n";
     }
 
     out.close();

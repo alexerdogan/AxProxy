@@ -31,10 +31,10 @@ void set_client_timeout(int fd) {
 
 HttpProxyServer::HttpProxyServer(uint16_t listen_port, uint16_t backend_port, VercelGatewayConfig vercel_config)
     : listen_port_(listen_port), vercel_config_(std::move(vercel_config)) {
-    forwarders_[static_cast<int>(ForwardTarget::Backend)] = std::make_unique<BackendForwarder>(backend_port);
-    forwarders_[static_cast<int>(ForwardTarget::Amp)] = std::make_unique<AmpForwarder>();
+    forwarders_[static_cast<size_t>(ForwardTarget::Backend)] = std::make_unique<BackendForwarder>(backend_port);
+    forwarders_[static_cast<size_t>(ForwardTarget::Amp)] = std::make_unique<AmpForwarder>();
     if (vercel_config_.is_active()) {
-        forwarders_[static_cast<int>(ForwardTarget::Vercel)] = std::make_unique<VercelForwarder>(vercel_config_.api_key);
+        forwarders_[static_cast<size_t>(ForwardTarget::Vercel)] = std::make_unique<VercelForwarder>(vercel_config_.api_key);
     }
 }
 
@@ -73,7 +73,9 @@ int HttpProxyServer::run(const std::atomic<bool>& running) const {
         set_client_timeout(client_fd);
         active_workers.fetch_add(1);
         std::thread([this, client_fd, &active_workers]() {
-            handle_client(client_fd);
+            try {
+                handle_client(client_fd);
+            } catch (...) {}
             close(client_fd);
             active_workers.fetch_sub(1);
         }).detach();
@@ -101,7 +103,7 @@ int HttpProxyServer::handle_client(int client_fd) const {
     }
 
     for (const auto& [k, v] : request.headers) {
-        if (lowercase(k) == "transfer-encoding") {
+        if (lowercase(k) == "transfer-encoding" && lowercase(trim(v)) != "identity") {
             auto resp = build_http_response(411, {{"Content-Type", "text/plain"}}, "Length Required");
             send_all(client_fd, resp.data(), resp.size());
             return 1;
@@ -117,8 +119,8 @@ int HttpProxyServer::handle_client(int client_fd) const {
         return 0;
     }
 
-    auto it = forwarders_.find(static_cast<int>(rewritten.target));
-    if (it != forwarders_.end() && it->second->forward(client_fd, request, rewritten)) {
+    const auto idx = static_cast<size_t>(rewritten.target);
+    if (idx < forwarders_.size() && forwarders_[idx] && forwarders_[idx]->forward(client_fd, request, rewritten)) {
         return 0;
     }
 

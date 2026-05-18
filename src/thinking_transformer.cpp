@@ -60,9 +60,8 @@ ThinkingTransformResult ThinkingTransformer::transform(nlohmann::json& j) {
 
     if (pos == std::string::npos) {
         if (model.size() >= 9 && model.rfind("-thinking") == model.size() - 9) {
-            result.thinking_enabled = true;
-        }
-        if (contains(model, "-thinking(")) {
+            std::string clean = model.substr(0, model.size() - 9);
+            j["model"] = clean;
             result.thinking_enabled = true;
         }
         return result;

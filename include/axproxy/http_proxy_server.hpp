@@ -3,11 +3,11 @@
 #include "axproxy/forwarder.hpp"
 #include "axproxy/thinking_proxy_logic.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
-#include <unordered_map>
 
 namespace axproxy {
 
@@ -22,7 +22,7 @@ private:
 
     uint16_t listen_port_;
     VercelGatewayConfig vercel_config_;
-    std::unordered_map<int, std::unique_ptr<Forwarder>> forwarders_;
+    std::array<std::unique_ptr<Forwarder>, static_cast<size_t>(ForwardTarget::Count)> forwarders_;
 };
 
 } // namespace axproxy

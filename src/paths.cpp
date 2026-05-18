@@ -11,10 +11,6 @@ std::filesystem::path home_dir() {
         auto p = std::filesystem::path(home);
         if (p.is_absolute()) return p;
     }
-    if (const char* pw = std::getenv("USERPROFILE"); pw && *pw) {
-        auto p = std::filesystem::path(pw);
-        if (p.is_absolute()) return p;
-    }
     std::cerr << "fatal: HOME environment variable is not set or not absolute\n";
     std::exit(1);
 }

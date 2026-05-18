@@ -73,19 +73,25 @@ std::optional<std::string> AuthCommandRunner::extract_copilot_device_code(const 
 }
 
 int AuthCommandRunner::run(const std::string& executable, const std::string& config_path, const AuthCommandRequest& request, std::string& message) {
-    int stdin_pipe[2];
-    int stdout_pipe[2];
-    int stderr_pipe[2];
+    int stdin_pipe[2] = {-1, -1};
+    int stdout_pipe[2] = {-1, -1};
+    int stderr_pipe[2] = {-1, -1};
+
+    auto close_pipes = [&]() {
+        for (int fd : {stdin_pipe[0], stdin_pipe[1], stdout_pipe[0], stdout_pipe[1], stderr_pipe[0], stderr_pipe[1]}) {
+            if (fd >= 0) close(fd);
+        }
+    };
+
     if (pipe(stdin_pipe) != 0 || pipe(stdout_pipe) != 0 || pipe(stderr_pipe) != 0) {
+        close_pipes();
         message = "failed to create auth pipes";
         return 1;
     }
 
     pid_t pid = fork();
     if (pid < 0) {
-        close(stdin_pipe[0]); close(stdin_pipe[1]);
-        close(stdout_pipe[0]); close(stdout_pipe[1]);
-        close(stderr_pipe[0]); close(stderr_pipe[1]);
+        close_pipes();
         message = "failed to fork auth process";
         return 1;
     }

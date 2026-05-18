@@ -234,7 +234,14 @@ std::string to_yaml_like(const nlohmann::json& root) {
     if (root.contains("oauth-excluded-models") && root["oauth-excluded-models"].is_object()) {
         out += "oauth-excluded-models:\n";
         for (auto it = root["oauth-excluded-models"].begin(); it != root["oauth-excluded-models"].end(); ++it) {
-            out += "  " + it.key() + ": [*]\n";
+            if (it.value().is_array()) {
+                out += "  " + it.key() + ": [";
+                for (size_t i = 0; i < it.value().size(); ++i) {
+                    if (i > 0) out += ", ";
+                    out += scalar_to_yaml(it.value()[i]);
+                }
+                out += "]\n";
+            }
         }
     }
 

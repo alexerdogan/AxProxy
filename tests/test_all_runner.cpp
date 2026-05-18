@@ -14,7 +14,8 @@ int main(int argc, char** argv) {
         "test_config_composer",
         "test_config_composer_validation",
         "test_auth_command_runner",
-        "test_backend_probe"
+        "test_backend_probe",
+        "test_http_and_utils"
     };
 
     fs::path bin_dir = fs::current_path();

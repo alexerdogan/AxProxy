@@ -5,10 +5,11 @@
 namespace axproxy {
 
 enum class ForwardTarget {
-    Backend,
-    Amp,
-    Vercel,
-    Redirect,
+    Backend = 0,
+    Amp = 1,
+    Vercel = 2,
+    Redirect = 3,
+    Count = 4,
 };
 
 struct VercelGatewayConfig {
