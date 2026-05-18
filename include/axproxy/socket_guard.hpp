@@ -21,8 +21,6 @@ struct SocketGuard {
         }
         return *this;
     }
-
-    int release() { return std::exchange(fd, -1); }
 };
 
 } // namespace axproxy

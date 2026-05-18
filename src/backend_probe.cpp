@@ -1,5 +1,6 @@
 #include "axproxy/backend_probe.hpp"
 #include "axproxy/config_store.hpp"
+#include "axproxy/http_utils.hpp"
 #include "axproxy/string_utils.hpp"
 
 #include <curl/curl.h>
@@ -27,12 +28,6 @@ BackendProbeConfig load_probe_config(ConfigStore& config) {
 }
 
 namespace {
-
-size_t write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
-    auto* out = static_cast<std::string*>(userdata);
-    out->append(ptr, size * nmemb);
-    return size * nmemb;
-}
 
 struct HeaderCapture {
     std::string target_header;
@@ -80,7 +75,7 @@ BackendProbeResult BackendProbe::probe_localhost(uint16_t port, const BackendPro
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_cb);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &capture);

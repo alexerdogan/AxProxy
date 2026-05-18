@@ -14,11 +14,9 @@ std::filesystem::path runtime_config_path();
 std::filesystem::path base_config_path();
 std::filesystem::path merged_config_path();
 std::filesystem::path auth_db_path();
-std::filesystem::path backend_dir();
 std::filesystem::path bundled_backend_path();
 std::filesystem::path provisioned_backend_path();
 
-void set_owner_only_permissions(const std::filesystem::path& path, bool is_dir);
 void ensure_private_file_permissions(const std::filesystem::path& path);
 void ensure_runtime_dirs();
 

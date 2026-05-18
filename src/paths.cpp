@@ -6,6 +6,20 @@
 
 namespace axproxy {
 
+namespace {
+
+std::filesystem::path backend_dir() { return home_dir() / ".local" / "lib" / "axproxy"; }
+
+void set_owner_only_permissions(const std::filesystem::path& path, bool is_dir) {
+    std::error_code ec;
+    const auto perms = is_dir
+        ? (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write | std::filesystem::perms::owner_exec)
+        : (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+    std::filesystem::permissions(path, perms, std::filesystem::perm_options::replace, ec);
+}
+
+} // namespace
+
 std::filesystem::path home_dir() {
     if (const char* home = std::getenv("HOME"); home && *home) {
         auto p = std::filesystem::path(home);
@@ -23,17 +37,8 @@ std::filesystem::path runtime_config_path()   { return config_dir() / "runtime.c
 std::filesystem::path base_config_path()      { return config_dir() / "base-config.yaml"; }
 std::filesystem::path merged_config_path()    { return config_dir() / "merged-config.yaml"; }
 std::filesystem::path auth_db_path()          { return config_dir() / "auth.db"; }
-std::filesystem::path backend_dir()           { return home_dir() / ".local" / "lib" / "axproxy"; }
 std::filesystem::path bundled_backend_path()  { return backend_dir() / "backend" / "cli-proxy-api-plus"; }
 std::filesystem::path provisioned_backend_path() { return backend_dir() / "cli-proxy-api-plus"; }
-
-void set_owner_only_permissions(const std::filesystem::path& path, bool is_dir) {
-    std::error_code ec;
-    const auto perms = is_dir
-        ? (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write | std::filesystem::perms::owner_exec)
-        : (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
-    std::filesystem::permissions(path, perms, std::filesystem::perm_options::replace, ec);
-}
 
 void ensure_private_file_permissions(const std::filesystem::path& path) {
     std::error_code ec;

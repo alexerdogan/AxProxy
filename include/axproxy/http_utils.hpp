@@ -12,8 +12,6 @@ constexpr const char* kInterleavedThinkingBeta = "interleaved-thinking-2025-05-1
 
 ssize_t send_all(int fd, const char* data, size_t len);
 
-std::string reason_phrase(int status);
-
 std::string build_http_response(
     int status_code,
     const std::vector<std::pair<std::string, std::string>>& headers,

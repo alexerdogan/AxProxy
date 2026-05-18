@@ -7,19 +7,7 @@
 
 namespace axproxy {
 
-ssize_t send_all(int fd, const char* data, size_t len) {
-    size_t sent = 0;
-    while (sent < len) {
-        const ssize_t n = ::send(fd, data + sent, len - sent, 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        if (n == 0) break;
-        sent += static_cast<size_t>(n);
-    }
-    return static_cast<ssize_t>(sent);
-}
+namespace {
 
 std::string reason_phrase(int status) {
     switch (status) {
@@ -37,6 +25,22 @@ std::string reason_phrase(int status) {
         case 502: return "Bad Gateway";
         default: return "Unknown";
     }
+}
+
+} // namespace
+
+ssize_t send_all(int fd, const char* data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        const ssize_t n = ::send(fd, data + sent, len - sent, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) break;
+        sent += static_cast<size_t>(n);
+    }
+    return static_cast<ssize_t>(sent);
 }
 
 std::string build_http_response(
