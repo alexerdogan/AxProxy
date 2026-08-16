@@ -36,6 +36,7 @@ std::filesystem::path runtime_config_path()   { return config_dir() / "runtime.c
 std::filesystem::path base_config_path()      { return config_dir() / "base-config.yaml"; }
 std::filesystem::path merged_config_path()    { return config_dir() / "merged-config.yaml"; }
 std::filesystem::path auth_db_path()          { return config_dir() / "auth.db"; }
+std::filesystem::path auth_cursor_path()      { return config_dir() / "auth.cursor"; }
 std::filesystem::path bundled_backend_path()  { return backend_dir() / "backend" / "cli-proxy-api-plus"; }
 std::filesystem::path provisioned_backend_path() { return backend_dir() / "cli-proxy-api-plus"; }
 
@@ -57,6 +58,7 @@ void ensure_runtime_dirs() {
 
     ensure_private_file_permissions(runtime_config_path());
     ensure_private_file_permissions(auth_db_path());
+    ensure_private_file_permissions(auth_cursor_path());
     ensure_private_file_permissions(base_config_path());
     ensure_private_file_permissions(merged_config_path());
     ensure_private_file_permissions(log_file_path());

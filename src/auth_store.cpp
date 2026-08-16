@@ -158,6 +158,12 @@ std::optional<AuthAccount> AuthStore::next_active(const std::string& provider) {
         return std::nullopt;
     }
 
+    // Seed from the persisted cursor so rotation continues across separate
+    // CLI invocations, not just within one long-lived process.
+    if (rr_cursor_by_provider_.find(provider) == rr_cursor_by_provider_.end()) {
+        rr_cursor_by_provider_ = load_cursors();
+    }
+
     size_t& cursor = rr_cursor_by_provider_[provider];
     if (cursor >= indexes.size()) {
         cursor = 0;
@@ -165,11 +171,41 @@ std::optional<AuthAccount> AuthStore::next_active(const std::string& provider) {
 
     const auto selected = accounts_[indexes[cursor]];
     cursor = (cursor + 1) % indexes.size();
+    save_cursors();
     return selected;
 }
 
 std::vector<AuthAccount> AuthStore::list() const {
     return accounts_;
+}
+
+std::unordered_map<std::string, size_t> AuthStore::load_cursors() const {
+    std::unordered_map<std::string, size_t> out;
+    std::ifstream in(auth_cursor_path());
+    if (!in.is_open()) return out;
+
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty()) continue;
+        auto fields = split_record(line);
+        if (fields.size() < 2) continue;
+        try {
+            out[fields[0]] = static_cast<size_t>(std::stoull(fields[1]));
+        } catch (...) {
+        }
+    }
+    return out;
+}
+
+void AuthStore::save_cursors() const {
+    ensure_runtime_dirs();
+    std::ofstream out(auth_cursor_path(), std::ios::trunc);
+    if (!out.is_open()) return;
+    for (const auto& [provider, cursor] : rr_cursor_by_provider_) {
+        out << escape_field(provider) << "|" << cursor << "\n";
+    }
+    out.close();
+    ensure_private_file_permissions(auth_cursor_path());
 }
 
 } // namespace axproxy

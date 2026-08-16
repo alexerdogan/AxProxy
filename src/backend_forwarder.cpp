@@ -50,10 +50,17 @@ bool BackendForwarder::stream(int client_fd, const HttpRequest& request, const R
     if (send_all(sock.fd, req_s.data(), req_s.size()) < 0) return false;
 
     std::vector<char> buf(kReadChunk);
-    const ssize_t first_n = recv(sock.fd, buf.data(), buf.size(), 0);
-    if (first_n <= 0) return false;
-
-    std::string first_chunk(buf.data(), static_cast<size_t>(first_n));
+    std::string first_chunk;
+    // Accumulate until we have at least the full status line, so the 404-retry
+    // decision and the HTTP prefix check don't depend on TCP segmentation.
+    while (first_chunk.find("\r\n") == std::string::npos) {
+        const ssize_t n = recv(sock.fd, buf.data(), buf.size(), 0);
+        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (n == 0) break;
+        first_chunk.append(buf.data(), static_cast<size_t>(n));
+        if (first_chunk.size() > kReadChunk) break;
+    }
+    if (first_chunk.empty()) return false;
 
     if (retry_with_api_prefix) {
         const bool is_404 = first_chunk.find("HTTP/1.1 404") != std::string::npos ||

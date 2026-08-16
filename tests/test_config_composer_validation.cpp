@@ -42,6 +42,21 @@ int main() {
         return 1;
     }
 
+    // Managed zai provider declared with an explicitly empty base-url must fail,
+    // consistent with the non-empty base-url requirement for other providers.
+    {
+        std::ofstream out(base);
+        out << "openai-compatibility:\n";
+        out << "  - name: zai\n";
+        out << "    base-url: \"\"\n";
+    }
+    auto zai_result = axproxy::ConfigComposer::compose_runtime_config(
+        base.string(), std::nullopt, reserved, {}, {}, {}, {}, {}, true, "zai", 8318, merged.string());
+    if (zai_result.ok) {
+        std::cerr << "expected validation failure for zai empty base-url\n";
+        return 1;
+    }
+
     std::cout << "ok\n";
     return 0;
 }

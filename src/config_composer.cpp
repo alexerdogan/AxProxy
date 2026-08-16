@@ -9,6 +9,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <cctype>
 
 #include "axproxy/paths.hpp"
 #include "axproxy/string_utils.hpp"
@@ -22,21 +23,31 @@ nlohmann::json parse_scalar(const std::string& raw) {
     if (v == "false") return false;
     if (v == "null") return nullptr;
 
-    bool is_int = !v.empty();
-    for (char c : v) {
-        if (!(std::isdigit(static_cast<unsigned char>(c)) || c == '-')) {
-            is_int = false;
-            break;
+    // Strict signed-integer check: optional single leading '-' followed by at
+    // least one digit, digits only thereafter. Rejects "-", "--", "1-2", etc.
+    bool is_int = false;
+    {
+        size_t i = (!v.empty() && v[0] == '-') ? 1 : 0;
+        if (i < v.size()) {
+            is_int = true;
+            for (; i < v.size(); ++i) {
+                if (!std::isdigit(static_cast<unsigned char>(v[i]))) {
+                    is_int = false;
+                    break;
+                }
+            }
         }
     }
     if (is_int) {
         try {
             return std::stoll(v);
         } catch (...) {
+            // Out of long long range: fall through and keep as string.
         }
     }
 
-    if ((starts_with(v, "\"") && ends_with(v, "\"")) || (starts_with(v, "'") && ends_with(v, "'"))) {
+    if (v.size() >= 2 &&
+        ((v.front() == '"' && v.back() == '"') || (v.front() == '\'' && v.back() == '\''))) {
         return v.substr(1, v.size() - 2);
     }
 
@@ -412,6 +423,14 @@ ComposeConfigResult ConfigComposer::compose_runtime_config(
 
             if (provider_id != managed_zai_provider_name) {
                 if (!entry.contains("base-url") || !entry["base-url"].is_string() || trim(entry["base-url"].get<std::string>()).empty()) {
+                    result.ok = false;
+                    result.error = "custom provider missing non-empty base-url: " + provider_id;
+                    return result;
+                }
+            } else if (entry.contains("base-url")) {
+                // The managed provider may omit base-url (a default is injected), but
+                // an explicitly declared base-url must still be a non-empty string.
+                if (!entry["base-url"].is_string() || trim(entry["base-url"].get<std::string>()).empty()) {
                     result.ok = false;
                     result.error = "custom provider missing non-empty base-url: " + provider_id;
                     return result;

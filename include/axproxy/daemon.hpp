@@ -33,6 +33,8 @@ private:
     void write_pid() const;
     void remove_pid() const;
 
+    // Cleared by handle_signal to stop run_foreground(). run_foreground() is
+    // single-shot: once this goes false the loop exits and the Daemon is done.
     std::atomic<bool> running_{true};
     file_time last_runtime_mtime_{};
     file_time last_auth_mtime_{};

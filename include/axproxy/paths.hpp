@@ -14,6 +14,7 @@ std::filesystem::path runtime_config_path();
 std::filesystem::path base_config_path();
 std::filesystem::path merged_config_path();
 std::filesystem::path auth_db_path();
+std::filesystem::path auth_cursor_path();
 std::filesystem::path bundled_backend_path();
 std::filesystem::path provisioned_backend_path();
 

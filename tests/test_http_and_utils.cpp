@@ -1,3 +1,4 @@
+#include "axproxy/http_request_parser.hpp"
 #include "axproxy/thinking_proxy_logic.hpp"
 #include "axproxy/thinking_transformer.hpp"
 #include "axproxy/model_alias_mapper.hpp"
@@ -7,6 +8,8 @@
 #include <iostream>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <sys/socket.h>
+#include <unistd.h>
 
 void test_string_utils() {
     assert(axproxy::starts_with("hello world", "hello"));
@@ -111,6 +114,73 @@ void test_redirect_routing() {
     std::cout << "  redirect_routing: ok\n";
 }
 
+// Feed a raw request through read_request via a socketpair, then parse it.
+static bool feed_and_read(const std::string& raw, std::string& out) {
+    int fds[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+    assert(write(fds[1], raw.data(), raw.size()) == static_cast<ssize_t>(raw.size()));
+    close(fds[1]); // signal EOF
+    const bool ok = axproxy::HttpRequestParser::read_request(fds[0], out);
+    close(fds[0]);
+    return ok;
+}
+
+void test_parse_header_trimming() {
+    // Tab after colon and trailing whitespace must be stripped from the value.
+    std::string raw =
+        "GET /v1/models HTTP/1.1\r\n"
+        "Authorization:\tBearer abc123 \r\n"
+        "X-Api-Key:   key-with-spaces   \r\n"
+        "\r\n";
+    axproxy::HttpRequest req;
+    assert(axproxy::HttpRequestParser::parse(raw, req));
+    bool saw_auth = false, saw_key = false;
+    for (const auto& [k, v] : req.headers) {
+        if (axproxy::lowercase(k) == "authorization") { assert(v == "Bearer abc123"); saw_auth = true; }
+        if (axproxy::lowercase(k) == "x-api-key") { assert(v == "key-with-spaces"); saw_key = true; }
+    }
+    assert(saw_auth && saw_key);
+    std::cout << "  parse_header_trimming: ok\n";
+}
+
+void test_parse_body_truncation() {
+    // Body carries pipelined bytes beyond Content-Length; they must be dropped.
+    std::string raw =
+        "POST /v1/messages HTTP/1.1\r\n"
+        "Content-Length: 5\r\n"
+        "\r\n"
+        "hello EXTRA-PIPELINED-BYTES";
+    axproxy::HttpRequest req;
+    assert(axproxy::HttpRequestParser::parse(raw, req));
+    assert(req.body == "hello");
+    std::cout << "  parse_body_truncation: ok\n";
+}
+
+void test_read_request_rejects_bad_content_length() {
+    // Negative / non-numeric Content-Length must be rejected outright.
+    std::string out;
+    assert(!feed_and_read(
+        "POST /v1/messages HTTP/1.1\r\nContent-Length: -1\r\n\r\n", out));
+    assert(!feed_and_read(
+        "POST /v1/messages HTTP/1.1\r\nContent-Length: 12abc\r\n\r\n", out));
+    // Conflicting duplicate Content-Length must be rejected.
+    assert(!feed_and_read(
+        "POST /v1/messages HTTP/1.1\r\nContent-Length: 3\r\nContent-Length: 5\r\n\r\nabc", out));
+    std::cout << "  read_request_rejects_bad_content_length: ok\n";
+}
+
+void test_read_request_valid() {
+    // Well-formed request with a body reads completely.
+    std::string out;
+    assert(feed_and_read(
+        "POST /v1/messages HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc", out));
+    axproxy::HttpRequest req;
+    assert(axproxy::HttpRequestParser::parse(out, req));
+    assert(req.method == "POST");
+    assert(req.body == "abc");
+    std::cout << "  read_request_valid: ok\n";
+}
+
 int main() {
     std::cout << "test_http_and_utils:\n";
     test_string_utils();
@@ -121,6 +191,10 @@ int main() {
     test_is_claude_model_json();
     test_vercel_routing();
     test_redirect_routing();
+    test_parse_header_trimming();
+    test_parse_body_truncation();
+    test_read_request_rejects_bad_content_length();
+    test_read_request_valid();
     std::cout << "all passed\n";
     return 0;
 }

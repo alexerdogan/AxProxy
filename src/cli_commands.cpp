@@ -49,7 +49,30 @@ int cmd_start(bool foreground, const std::string& self_path) {
     pid_t pid = pm.launch(spec);
     if (pid <= 0) { std::cerr << "failed to start daemon\n"; return 1; }
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    // Poll for actual readiness rather than a fixed sleep: the daemon only binds
+    // the proxy after the backend passes its readiness probe (up to a few seconds),
+    // so a bare is_running() check can report success before the proxy is usable.
+    RuntimeContext ctx;
+    std::string ctx_error;
+    const bool have_ctx = build_runtime_context(ctx, self_path, ctx_error);
+    const auto probe_cfg = have_ctx ? load_probe_config(ctx.config) : BackendProbeConfig{};
+
+    constexpr int poll_ms = 200;
+    constexpr int max_wait_ms = 6000;
+    for (int elapsed = 0; elapsed < max_wait_ms; elapsed += poll_ms) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
+        if (!pm.is_running(pid)) {
+            std::cerr << "daemon exited right after start (likely port conflict or backend launch failure). Check axproxy logs.\n";
+            return 1;
+        }
+        if (have_ctx) {
+            const auto probe = BackendProbe::probe_localhost(static_cast<uint16_t>(ctx.backend_port), probe_cfg);
+            if (probe.ok) break;
+        } else {
+            break;
+        }
+    }
+
     if (!pm.is_running(pid)) {
         std::cerr << "daemon exited right after start (likely port conflict or backend launch failure). Check axproxy logs.\n";
         return 1;

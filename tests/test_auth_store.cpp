@@ -8,6 +8,7 @@ int main() {
     using namespace axproxy;
 
     std::filesystem::remove(auth_db_path());
+    std::filesystem::remove(auth_cursor_path());
 
     AuthStore store;
     store.load();
@@ -45,6 +46,37 @@ int main() {
     auto only = reload.next_active("claude");
     if (!only || only->label != "a2") {
         std::cerr << "expected only a2 active\n";
+        return 1;
+    }
+
+    // Cursor persistence: rotation must continue across separate AuthStore
+    // instances (as happens across CLI invocations), not restart each time.
+    std::filesystem::remove(auth_db_path());
+    std::filesystem::remove(auth_cursor_path());
+    {
+        AuthStore seed;
+        seed.load();
+        seed.upsert(AuthAccount{"codex", "c1", "t1", false});
+        seed.upsert(AuthAccount{"codex", "c2", "t2", false});
+        if (!seed.save()) { std::cerr << "seed save failed\n"; return 1; }
+    }
+    std::string first, second;
+    {
+        AuthStore s1;
+        s1.load();
+        auto sel = s1.next_active("codex");
+        if (!sel) { std::cerr << "persist: no selection s1\n"; return 1; }
+        first = sel->label;
+    }
+    {
+        AuthStore s2;
+        s2.load();
+        auto sel = s2.next_active("codex");
+        if (!sel) { std::cerr << "persist: no selection s2\n"; return 1; }
+        second = sel->label;
+    }
+    if (first == second) {
+        std::cerr << "cursor not persisted across instances (got " << first << " twice)\n";
         return 1;
     }
 

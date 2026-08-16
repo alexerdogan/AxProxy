@@ -28,6 +28,9 @@ void set_client_timeout(int fd) {
     tv.tv_sec = kClientTimeoutSec;
     tv.tv_usec = 0;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    // Also bound writes so a client that stops reading can't pin a worker thread
+    // for the full lifetime of a large/streamed response.
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 } // namespace
 
