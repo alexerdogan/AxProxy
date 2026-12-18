@@ -31,7 +31,14 @@ add_library(axproxy_core
 target_include_directories(axproxy_core PUBLIC include third_party)
 target_compile_options(axproxy_core PRIVATE -Wall -Wextra -Wpedantic)
 find_package(CURL REQUIRED)
+find_package(yaml-cpp REQUIRED)
 target_link_libraries(axproxy_core PUBLIC CURL::libcurl)
+# yaml-cpp 0.8+ exports a namespaced target; 0.7 (Ubuntu 22.04) only the plain one.
+if(TARGET yaml-cpp::yaml-cpp)
+    target_link_libraries(axproxy_core PUBLIC yaml-cpp::yaml-cpp)
+else()
+    target_link_libraries(axproxy_core PUBLIC yaml-cpp)
+endif()
 
 option(ENABLE_SANITIZERS "Enable ASan+UBSan" OFF)
 if(ENABLE_SANITIZERS)

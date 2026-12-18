@@ -9,12 +9,13 @@ AxProxy is a Linux CLI + user-service proxy daemon that runs a local gateway on 
 - `cmake` (3.16+)
 - `curl`, `pkg-config`
 - `libcurl4-openssl-dev`
+- `libyaml-cpp-dev`
 
 Install dependencies:
 
 ```bash
 sudo apt update
-sudo apt install -y build-essential cmake curl pkg-config libcurl4-openssl-dev
+sudo apt install -y build-essential cmake curl pkg-config libcurl4-openssl-dev libyaml-cpp-dev
 ```
 
 ---

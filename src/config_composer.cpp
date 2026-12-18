@@ -1,15 +1,14 @@
 #include "axproxy/config_composer.hpp"
 
-#include <nlohmann/json.hpp>
+#include <yaml-cpp/yaml.h>
 
+#include <cstddef>
 #include <fstream>
 #include <optional>
 #include <set>
-#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
-#include <cctype>
 
 #include "axproxy/paths.hpp"
 #include "axproxy/string_utils.hpp"
@@ -17,293 +16,187 @@
 namespace axproxy {
 namespace {
 
-nlohmann::json parse_scalar(const std::string& raw) {
-    const auto v = trim(raw);
-    if (v == "true") return true;
-    if (v == "false") return false;
-    if (v == "null") return nullptr;
+// yaml-cpp tags scalars written plain in the source as "?" and quoted or block
+// scalars as "!". Emitting each kind the same way it was written keeps the
+// types the backend resolves: "600" stays a string, 32768 stays an integer.
+constexpr const char* kPlainTag = "?";
+constexpr const char* kNonPlainTag = "!";
 
-    // Strict signed-integer check: optional single leading '-' followed by at
-    // least one digit, digits only thereafter. Rejects "-", "--", "1-2", etc.
-    bool is_int = false;
-    {
-        size_t i = (!v.empty() && v[0] == '-') ? 1 : 0;
-        if (i < v.size()) {
-            is_int = true;
-            for (; i < v.size(); ++i) {
-                if (!std::isdigit(static_cast<unsigned char>(v[i]))) {
-                    is_int = false;
-                    break;
-                }
-            }
-        }
-    }
-    if (is_int) {
-        try {
-            return std::stoll(v);
-        } catch (...) {
-            // Out of long long range: fall through and keep as string.
-        }
-    }
-
-    if (v.size() >= 2 &&
-        ((v.front() == '"' && v.back() == '"') || (v.front() == '\'' && v.back() == '\''))) {
-        return v.substr(1, v.size() - 2);
-    }
-
-    return v;
-}
-
-bool parse_yaml_like_to_json(const std::string& path, nlohmann::json& out, std::string& /*error*/) {
+std::optional<YAML::Node> load_yaml_mapping(const std::string& path, std::string& error) {
     std::ifstream in(path);
     if (!in.is_open()) {
-        out = nlohmann::json::object();
-        return true;
+        return YAML::Node(YAML::NodeType::Map);
     }
 
-    out = nlohmann::json::object();
-    std::string line;
-
-    bool in_api_keys = false;
-    bool in_oauth_excluded = false;
-    bool in_openai_compat = false;
-    nlohmann::json openai_compat = nlohmann::json::array();
-    nlohmann::json* current_provider = nullptr;
-
-    while (std::getline(in, line)) {
-        if (line.empty()) continue;
-        const auto t = trim(line);
-        if (t.empty() || t[0] == '#') continue;
-
-        if (t == "api-keys:") {
-            in_api_keys = true;
-            in_oauth_excluded = false;
-            in_openai_compat = false;
-            out["api-keys"] = nlohmann::json::array();
-            continue;
-        }
-
-        if (t == "oauth-excluded-models:") {
-            in_api_keys = false;
-            in_oauth_excluded = true;
-            in_openai_compat = false;
-            out["oauth-excluded-models"] = nlohmann::json::object();
-            continue;
-        }
-
-        if (t == "openai-compatibility:") {
-            in_api_keys = false;
-            in_openai_compat = true;
-            in_oauth_excluded = false;
-            current_provider = nullptr;
-            continue;
-        }
-
-        if (in_api_keys) {
-            if (line.rfind("  ", 0) != 0) {
-                in_api_keys = false;
-            } else {
-                const auto item = trim(line);
-                if (starts_with(item, "- ")) {
-                    auto value = trim(item.substr(2));
-                    if ((starts_with(value, "\"") && ends_with(value, "\"")) || (starts_with(value, "'") && ends_with(value, "'"))) {
-                        value = value.substr(1, value.size() - 2);
-                    }
-                    if (!value.empty()) {
-                        out["api-keys"].push_back(value);
-                    }
-                    continue;
-                }
-            }
-        }
-
-        if (in_oauth_excluded) {
-            if (line.rfind("  ", 0) != 0) {
-                in_oauth_excluded = false;
-            } else {
-                const auto kv = trim(line);
-                const auto sep = kv.find(':');
-                if (sep != std::string::npos) {
-                    const auto key = trim(kv.substr(0, sep));
-                    const auto val = trim(kv.substr(sep + 1));
-                    if (val == "[*]" || val == "['*']" || val == "[\"*\"]") {
-                        out["oauth-excluded-models"][key] = nlohmann::json::array({"*"});
-                    } else if (!val.empty() && val[0] == '[' && val.back() == ']') {
-                        auto inner = trim(val.substr(1, val.size() - 2));
-                        nlohmann::json arr = nlohmann::json::array();
-                        std::stringstream ss(inner);
-                        std::string token;
-                        while (std::getline(ss, token, ',')) {
-                            auto parsed = parse_scalar(token);
-                            arr.push_back(parsed);
-                        }
-                        out["oauth-excluded-models"][key] = arr;
-                    } else if (!val.empty()) {
-                        out["oauth-excluded-models"][key] = nlohmann::json::array({parse_scalar(val)});
-                    }
-                    continue;
-                }
-            }
-        }
-
-        if (in_openai_compat) {
-            if (starts_with(t, "- ")) {
-                openai_compat.push_back(nlohmann::json::object());
-                current_provider = &openai_compat.back();
-                const auto rest = trim(t.substr(2));
-                if (!rest.empty()) {
-                    const auto sep = rest.find(':');
-                    if (sep != std::string::npos) {
-                        (*current_provider)[trim(rest.substr(0, sep))] = parse_scalar(rest.substr(sep + 1));
-                    }
-                }
-                continue;
-            }
-
-            if (line.rfind("    ", 0) == 0 && current_provider != nullptr) {
-                const auto kv = trim(line);
-                const auto sep = kv.find(':');
-                if (sep != std::string::npos) {
-                    (*current_provider)[trim(kv.substr(0, sep))] = parse_scalar(kv.substr(sep + 1));
-                }
-                continue;
-            }
-
-            if (line.rfind("  ", 0) != 0) {
-                in_openai_compat = false;
-                current_provider = nullptr;
-            }
-        }
-
-        if (in_api_keys || in_oauth_excluded || in_openai_compat) {
-            continue;
-        }
-
-        const auto sep = t.find(':');
-        if (sep != std::string::npos) {
-            const auto key = trim(t.substr(0, sep));
-            const auto val = trim(t.substr(sep + 1));
-            if (!val.empty()) {
-                out[key] = parse_scalar(val);
-            }
-        }
+    YAML::Node root;
+    try {
+        root = YAML::Load(in);
+    } catch (const YAML::Exception& e) {
+        error = path + ": " + e.what();
+        return std::nullopt;
     }
 
-    if (!openai_compat.empty()) {
-        out["openai-compatibility"] = openai_compat;
+    if (root.IsNull()) {
+        return YAML::Node(YAML::NodeType::Map);
     }
-
-    return true;
+    if (!root.IsMap()) {
+        error = path + ": top-level YAML value must be a mapping";
+        return std::nullopt;
+    }
+    return root;
 }
 
-std::string scalar_to_yaml(const nlohmann::json& value) {
-    if (value.is_string()) {
-        return value.get<std::string>();
-    }
-    if (value.is_boolean()) {
-        return value.get<bool>() ? "true" : "false";
-    }
-    if (value.is_number_integer()) {
-        return std::to_string(value.get<long long>());
-    }
-    if (value.is_null()) {
-        return "null";
-    }
-    return value.dump();
+std::optional<YAML::Node> find_key(const YAML::Node& map, const std::string& key) {
+    if (!map.IsMap()) return std::nullopt;
+    const YAML::Node value = map[key];
+    if (!value.IsDefined()) return std::nullopt;
+    return value;
 }
 
-std::string to_yaml_like(const nlohmann::json& root) {
-    std::string out;
-
-    auto append_string_array = [&](const std::string& key) {
-        if (!root.contains(key) || !root[key].is_array()) {
-            return;
-        }
-        out += key + ":\n";
-        for (const auto& entry : root[key]) {
-            if (entry.is_string()) {
-                out += "  - " + entry.get<std::string>() + "\n";
-            }
-        }
-    };
-
-    auto append_simple_keys = [&](const nlohmann::json& src) {
-        for (auto it = src.begin(); it != src.end(); ++it) {
-            if (it.key() == "oauth-excluded-models" || it.key() == "openai-compatibility") {
-                continue;
-            }
-            if (it.value().is_primitive()) {
-                out += it.key() + ": " + scalar_to_yaml(it.value()) + "\n";
-            }
-        }
-    };
-
-    append_simple_keys(root);
-    append_string_array("api-keys");
-
-    if (root.contains("oauth-excluded-models") && root["oauth-excluded-models"].is_object()) {
-        out += "oauth-excluded-models:\n";
-        for (auto it = root["oauth-excluded-models"].begin(); it != root["oauth-excluded-models"].end(); ++it) {
-            if (it.value().is_array()) {
-                out += "  " + it.key() + ": [";
-                for (size_t i = 0; i < it.value().size(); ++i) {
-                    if (i > 0) out += ", ";
-                    out += scalar_to_yaml(it.value()[i]);
-                }
-                out += "]\n";
-            }
-        }
-    }
-
-    if (root.contains("openai-compatibility") && root["openai-compatibility"].is_array()) {
-        out += "openai-compatibility:\n";
-        for (const auto& provider : root["openai-compatibility"]) {
-            if (!provider.is_object()) continue;
-            bool first = true;
-            for (auto it = provider.begin(); it != provider.end(); ++it) {
-                if (it.value().is_array()) {
-                    continue;
-                }
-                if (first) {
-                    out += "  - " + it.key() + ": " + scalar_to_yaml(it.value()) + "\n";
-                    first = false;
-                } else {
-                    out += "    " + it.key() + ": " + scalar_to_yaml(it.value()) + "\n";
-                }
-            }
-
-            if (provider.contains("api-key-entries") && provider["api-key-entries"].is_array()) {
-                for (const auto& entry : provider["api-key-entries"]) {
-                    if (!entry.is_object() || !entry.contains("api-key")) continue;
-                    if (first) {
-                        out += "  - name: " + provider.value("name", std::string("")) + "\n";
-                        first = false;
-                    }
-                    out += "    api-key-entries: [{api-key: " + entry["api-key"].get<std::string>() + "}]\n";
-                }
-            }
-        }
-    }
-
-    return out;
+std::optional<std::string> scalar_at(const YAML::Node& map, const std::string& key) {
+    const auto value = find_key(map, key);
+    if (!value || !value->IsScalar()) return std::nullopt;
+    return value->Scalar();
 }
 
-std::vector<nlohmann::json> parse_api_key_entries(const nlohmann::json& provider) {
-    std::vector<nlohmann::json> out;
-    if (!provider.is_object() || !provider.contains("api-key-entries") || !provider["api-key-entries"].is_array()) {
-        return out;
+// Tagged like a quoted scalar so it is emitted quoted and values such as
+// "123" or "true" still reach the backend as strings.
+YAML::Node string_node(const std::string& value) {
+    YAML::Node node(value);
+    node.SetTag(kNonPlainTag);
+    return node;
+}
+
+void emit_tag(YAML::Emitter& out, const std::string& tag) {
+    if (!tag.empty() && tag != kPlainTag && tag != kNonPlainTag) {
+        out << YAML::VerbatimTag(tag);
     }
-    std::set<std::string> seen;
-    for (const auto& entry : provider["api-key-entries"]) {
-        if (!entry.is_object() || !entry.contains("api-key") || !entry["api-key"].is_string()) {
+}
+
+void emit_node(YAML::Emitter& out, const YAML::Node& node) {
+    switch (node.Type()) {
+    case YAML::NodeType::Undefined:
+    case YAML::NodeType::Null:
+        out << YAML::Null;
+        return;
+    case YAML::NodeType::Scalar:
+        emit_tag(out, node.Tag());
+        if (node.Tag() == kNonPlainTag) out << YAML::DoubleQuoted;
+        out << node.Scalar();
+        return;
+    case YAML::NodeType::Sequence:
+        emit_tag(out, node.Tag());
+        if (node.Style() == YAML::EmitterStyle::Flow) out << YAML::Flow;
+        out << YAML::BeginSeq;
+        for (const auto& item : node) emit_node(out, item);
+        out << YAML::EndSeq;
+        return;
+    case YAML::NodeType::Map:
+        emit_tag(out, node.Tag());
+        if (node.Style() == YAML::EmitterStyle::Flow) out << YAML::Flow;
+        out << YAML::BeginMap;
+        for (const auto& kv : node) {
+            out << YAML::Key;
+            emit_node(out, kv.first);
+            out << YAML::Value;
+            emit_node(out, kv.second);
+        }
+        out << YAML::EndMap;
+        return;
+    }
+}
+
+std::optional<std::string> to_yaml(const YAML::Node& root, std::string& error) {
+    YAML::Emitter out;
+    out.SetIndent(2);
+    emit_node(out, root);
+    if (!out.good()) {
+        error = out.GetLastError();
+        return std::nullopt;
+    }
+    return std::string(out.c_str()) + "\n";
+}
+
+void merge_openai_compatibility(YAML::Node& providers, const YAML::Node& user_providers) {
+    std::unordered_map<std::string, std::size_t> index;
+    for (std::size_t i = 0; i < providers.size(); ++i) {
+        if (const auto name = scalar_at(providers[i], "name")) index[*name] = i;
+    }
+
+    for (const auto& entry : user_providers) {
+        const auto name = scalar_at(entry, "name");
+        if (!name) {
+            providers.push_back(YAML::Clone(entry));
             continue;
         }
-        const auto key = entry["api-key"].get<std::string>();
-        if (key.empty() || seen.count(key)) continue;
-        seen.insert(key);
-        out.push_back(nlohmann::json::object({{"api-key", key}}));
+
+        const auto it = index.find(*name);
+        if (it == index.end()) {
+            index[*name] = providers.size();
+            providers.push_back(YAML::Clone(entry));
+            continue;
+        }
+
+        YAML::Node existing = providers[it->second];
+        for (const auto& field : entry) {
+            if (field.first.IsScalar()) existing[field.first.Scalar()] = YAML::Clone(field.second);
+        }
     }
-    return out;
+}
+
+void overlay_user_config(YAML::Node& root, const YAML::Node& user_root) {
+    for (const auto& kv : user_root) {
+        if (!kv.first.IsScalar()) continue;
+        const std::string key = kv.first.Scalar();
+        const YAML::Node& value = kv.second;
+        const auto existing = find_key(root, key);
+
+        if (key == "openai-compatibility" && value.IsSequence() && existing && existing->IsSequence()) {
+            YAML::Node merged = YAML::Clone(*existing);
+            merge_openai_compatibility(merged, value);
+            root[key] = merged;
+        } else if (value.IsMap() && existing && existing->IsMap()) {
+            YAML::Node merged = YAML::Clone(*existing);
+            for (const auto& field : value) {
+                if (field.first.IsScalar()) merged[field.first.Scalar()] = YAML::Clone(field.second);
+            }
+            root[key] = merged;
+        } else {
+            root[key] = YAML::Clone(value);
+        }
+    }
+}
+
+// Only a plain integer counts: a quoted "8318" would reach the backend as a string.
+bool has_backend_port(const YAML::Node& root, int backend_port) {
+    const auto port = find_key(root, "port");
+    if (!port || !port->IsScalar() || port->Tag() != kPlainTag) return false;
+    try {
+        return port->as<int>() == backend_port;
+    } catch (const YAML::Exception&) {
+        return false;
+    }
+}
+
+// Keeps each configured entry whole so per-key fields such as proxy-url survive.
+YAML::Node collect_api_key_entries(const YAML::Node& provider, std::set<std::string>& seen) {
+    YAML::Node entries(YAML::NodeType::Sequence);
+    const auto configured = find_key(provider, "api-key-entries");
+    if (!configured || !configured->IsSequence()) return entries;
+
+    for (const auto& entry : *configured) {
+        const auto key = scalar_at(entry, "api-key");
+        if (!key || key->empty() || !seen.insert(*key).second) continue;
+        entries.push_back(YAML::Clone(entry));
+    }
+    return entries;
+}
+
+void append_api_key_entry(YAML::Node& entries, std::set<std::string>& seen, const std::string& key) {
+    if (key.empty() || !seen.insert(key).second) return;
+    YAML::Node entry(YAML::NodeType::Map);
+    entry["api-key"] = string_node(key);
+    entries.push_back(entry);
 }
 
 } // namespace
@@ -324,96 +217,53 @@ ComposeConfigResult ConfigComposer::compose_runtime_config(
 ) {
     ComposeConfigResult result;
 
-    nlohmann::json bundled_root;
     std::string parse_error;
-    if (!parse_yaml_like_to_json(bundled_config_path, bundled_root, parse_error)) {
+    const auto bundled_root = load_yaml_mapping(bundled_config_path, parse_error);
+    if (!bundled_root) {
         result.ok = false;
-        result.error = parse_error.empty() ? "failed to parse bundled config" : parse_error;
+        result.error = "failed to parse bundled config: " + parse_error;
         return result;
     }
 
-    nlohmann::json root = bundled_root;
+    YAML::Node root = *bundled_root;
     bool has_user_config = false;
 
     if (user_config_path.has_value()) {
-        nlohmann::json user_root;
         std::string user_error;
-        if (!parse_yaml_like_to_json(*user_config_path, user_root, user_error)) {
+        const auto user_root = load_yaml_mapping(*user_config_path, user_error);
+        if (!user_root) {
             result.ok = false;
-            result.error = user_error.empty() ? "failed to parse user config" : user_error;
+            result.error = "failed to parse user config: " + user_error;
             return result;
         }
 
         has_user_config = true;
-
-        for (auto it = user_root.begin(); it != user_root.end(); ++it) {
-            if (it.key() == "openai-compatibility" && it.value().is_array() && root.contains("openai-compatibility") && root["openai-compatibility"].is_array()) {
-                nlohmann::json merged = root["openai-compatibility"];
-                std::unordered_map<std::string, size_t> index;
-                for (size_t i = 0; i < merged.size(); ++i) {
-                    if (merged[i].is_object() && merged[i].contains("name") && merged[i]["name"].is_string()) {
-                        index[merged[i]["name"].get<std::string>()] = i;
-                    }
-                }
-
-                for (const auto& entry : it.value()) {
-                    if (!entry.is_object() || !entry.contains("name") || !entry["name"].is_string()) {
-                        merged.push_back(entry);
-                        continue;
-                    }
-                    const auto name = entry["name"].get<std::string>();
-                    if (!index.count(name)) {
-                        index[name] = merged.size();
-                        merged.push_back(entry);
-                        continue;
-                    }
-
-                    auto existing = merged[index[name]];
-                    for (auto eit = entry.begin(); eit != entry.end(); ++eit) {
-                        existing[eit.key()] = eit.value();
-                    }
-                    merged[index[name]] = existing;
-                }
-
-                root["openai-compatibility"] = merged;
-                continue;
-            }
-
-            if (it.value().is_object() && root.contains(it.key()) && root[it.key()].is_object()) {
-                auto merged_obj = root[it.key()];
-                for (auto eit = it.value().begin(); eit != it.value().end(); ++eit) {
-                    merged_obj[eit.key()] = eit.value();
-                }
-                root[it.key()] = merged_obj;
-            } else {
-                root[it.key()] = it.value();
-            }
-        }
+        overlay_user_config(root, *user_root);
     }
 
     const std::unordered_set<std::string> reserved(reserved_provider_ids.begin(), reserved_provider_ids.end());
-    if (root.contains("openai-compatibility") && root["openai-compatibility"].is_array()) {
+    if (const auto compat = find_key(root, "openai-compatibility"); compat && compat->IsSequence()) {
         std::unordered_set<std::string> seen_provider;
-        for (const auto& entry : root["openai-compatibility"]) {
-            if (!entry.is_object()) {
+        for (const auto& entry : *compat) {
+            if (!entry.IsMap()) {
                 result.ok = false;
                 result.error = "openai-compatibility entries must be mappings";
                 return result;
             }
 
-            if (!entry.contains("name") || !entry["name"].is_string() || trim(entry["name"].get<std::string>()).empty()) {
+            const auto raw_name = scalar_at(entry, "name");
+            const auto provider_id = raw_name ? trim(*raw_name) : std::string();
+            if (provider_id.empty()) {
                 result.ok = false;
                 result.error = "openai-compatibility provider must define non-empty name";
                 return result;
             }
 
-            const auto provider_id = trim(entry["name"].get<std::string>());
-            if (seen_provider.count(provider_id)) {
+            if (!seen_provider.insert(provider_id).second) {
                 result.ok = false;
                 result.error = "duplicate openai-compatibility provider: " + provider_id;
                 return result;
             }
-            seen_provider.insert(provider_id);
 
             if (reserved.count(provider_id) > 0 && provider_id != managed_zai_provider_name) {
                 result.ok = false;
@@ -421,77 +271,73 @@ ComposeConfigResult ConfigComposer::compose_runtime_config(
                 return result;
             }
 
+            const auto base_url = scalar_at(entry, "base-url");
+            const bool has_base_url = base_url && !trim(*base_url).empty();
             if (provider_id != managed_zai_provider_name) {
-                if (!entry.contains("base-url") || !entry["base-url"].is_string() || trim(entry["base-url"].get<std::string>()).empty()) {
+                if (!has_base_url) {
                     result.ok = false;
                     result.error = "custom provider missing non-empty base-url: " + provider_id;
                     return result;
                 }
-            } else if (entry.contains("base-url")) {
+            } else if (find_key(entry, "base-url") && !has_base_url) {
                 // The managed provider may omit base-url (a default is injected), but
                 // an explicitly declared base-url must still be a non-empty string.
-                if (!entry["base-url"].is_string() || trim(entry["base-url"].get<std::string>()).empty()) {
-                    result.ok = false;
-                    result.error = "custom provider missing non-empty base-url: " + provider_id;
-                    return result;
-                }
+                result.ok = false;
+                result.error = "custom provider missing non-empty base-url: " + provider_id;
+                return result;
             }
         }
     }
 
     bool normalized_defaults = false;
 
-    if (!root.contains("auth-dir") || !root["auth-dir"].is_string() || trim(root["auth-dir"].get<std::string>()).empty()) {
-        root["auth-dir"] = "~/.cli-proxy-api";
+    const auto auth_dir = scalar_at(root, "auth-dir");
+    if (!auth_dir || trim(*auth_dir).empty()) {
+        root["auth-dir"] = string_node("~/.cli-proxy-api");
         normalized_defaults = true;
     }
 
-    if (!root.contains("port") || !root["port"].is_number_integer() || root["port"].get<int>() != backend_port) {
+    if (!has_backend_port(root, backend_port)) {
         root["port"] = backend_port;
         normalized_defaults = true;
     }
 
-    nlohmann::json api_keys = root.value("api-keys", nlohmann::json::array());
-    if (!api_keys.is_array()) {
-        api_keys = nlohmann::json::array();
-    }
     {
         std::set<std::string> seen;
-        nlohmann::json merged_api_keys = nlohmann::json::array();
+        YAML::Node merged_api_keys(YAML::NodeType::Sequence);
+        auto add_key = [&](const std::string& raw) {
+            const auto key = trim(raw);
+            if (key.empty() || !seen.insert(key).second) return;
+            merged_api_keys.push_back(string_node(key));
+        };
 
-        for (const auto& entry : api_keys) {
-            if (!entry.is_string()) {
-                continue;
+        if (const auto api_keys = find_key(root, "api-keys"); api_keys && api_keys->IsSequence()) {
+            for (const auto& entry : *api_keys) {
+                if (entry.IsScalar()) add_key(entry.Scalar());
             }
-            const auto key = trim(entry.get<std::string>());
-            if (key.empty() || !seen.insert(key).second) {
-                continue;
-            }
-            merged_api_keys.push_back(key);
         }
+        for (const auto& key : local_client_api_keys) add_key(key);
 
-        for (const auto& key_raw : local_client_api_keys) {
-            const auto key = trim(key_raw);
-            if (key.empty() || !seen.insert(key).second) {
-                continue;
-            }
-            merged_api_keys.push_back(key);
-        }
-
-        if (!merged_api_keys.empty()) {
+        if (merged_api_keys.size() > 0) {
             root["api-keys"] = merged_api_keys;
         }
     }
 
-    nlohmann::json oauth_excluded = root.value("oauth-excluded-models", nlohmann::json::object());
-    if (!oauth_excluded.is_object()) {
-        oauth_excluded = nlohmann::json::object();
-    }
-    for (const auto& provider_key : disabled_oauth_provider_keys) {
-        oauth_excluded[provider_key] = nlohmann::json::array({"*"});
-    }
-    if (!oauth_excluded.empty()) {
-        root["oauth-excluded-models"] = oauth_excluded;
+    {
+        const auto existing = find_key(root, "oauth-excluded-models");
+        YAML::Node oauth_excluded = existing && existing->IsMap()
+            ? YAML::Clone(*existing)
+            : YAML::Node(YAML::NodeType::Map);
+        for (const auto& provider_key : disabled_oauth_provider_keys) {
+            YAML::Node all_models(YAML::NodeType::Sequence);
+            all_models.push_back(string_node("*"));
+            oauth_excluded[provider_key] = all_models;
+        }
+        if (oauth_excluded.size() > 0) {
+            root["oauth-excluded-models"] = oauth_excluded;
+        } else {
+            root.remove("oauth-excluded-models");
+        }
     }
 
     const bool needs_merged_config = has_user_config ||
@@ -508,7 +354,7 @@ ComposeConfigResult ConfigComposer::compose_runtime_config(
         return result;
     }
 
-    std::set<std::string> disabled_custom(disabled_custom_provider_ids.begin(), disabled_custom_provider_ids.end());
+    const std::set<std::string> disabled_custom(disabled_custom_provider_ids.begin(), disabled_custom_provider_ids.end());
 
     std::unordered_map<std::string, std::vector<std::string>> auth_by_provider;
     for (const auto& rec : custom_provider_auth_records) {
@@ -518,83 +364,65 @@ ComposeConfigResult ConfigComposer::compose_runtime_config(
         auth_by_provider[rec.provider_id].push_back(rec.api_key);
     }
 
-    nlohmann::json merged = nlohmann::json::array();
-    nlohmann::json managed_zai_base;
-    bool have_managed_zai_base = false;
+    YAML::Node providers(YAML::NodeType::Sequence);
+    std::optional<YAML::Node> managed_zai_base;
 
-    if (root.contains("openai-compatibility") && root["openai-compatibility"].is_array()) {
-        for (const auto& entry : root["openai-compatibility"]) {
-            if (!entry.is_object()) continue;
-            auto provider = entry;
-            if (!provider.contains("name") || !provider["name"].is_string()) {
+    if (const auto compat = find_key(root, "openai-compatibility"); compat && compat->IsSequence()) {
+        for (const auto& entry : *compat) {
+            const auto provider_id = scalar_at(entry, "name");
+            if (!provider_id) continue;
+
+            if (*provider_id == managed_zai_provider_name) {
+                managed_zai_base = YAML::Clone(entry);
                 continue;
             }
-            const auto provider_id = provider["name"].get<std::string>();
-            if (provider_id == managed_zai_provider_name) {
-                managed_zai_base = provider;
-                have_managed_zai_base = true;
-                continue;
-            }
-
-            if (disabled_custom.count(provider_id)) {
+            if (disabled_custom.count(*provider_id)) {
                 continue;
             }
 
-            auto keys = parse_api_key_entries(provider);
-            if (auth_by_provider.count(provider_id)) {
-                std::set<std::string> seen;
-                for (const auto& j : keys) {
-                    seen.insert(j["api-key"].get<std::string>());
-                }
-                for (const auto& k : auth_by_provider[provider_id]) {
-                    if (!seen.count(k)) {
-                        keys.push_back(nlohmann::json::object({{"api-key", k}}));
-                        seen.insert(k);
-                    }
-                }
+            YAML::Node provider = YAML::Clone(entry);
+            std::set<std::string> seen;
+            YAML::Node keys = collect_api_key_entries(provider, seen);
+            if (const auto auth = auth_by_provider.find(*provider_id); auth != auth_by_provider.end()) {
+                for (const auto& key : auth->second) append_api_key_entry(keys, seen, key);
             }
 
-            if (!keys.empty()) {
-                provider["api-key-entries"] = nlohmann::json::array();
-                for (const auto& j : keys) {
-                    provider["api-key-entries"].push_back(j);
-                }
-                merged.push_back(provider);
+            if (keys.size() > 0) {
+                provider["api-key-entries"] = keys;
+                providers.push_back(provider);
             }
         }
     }
 
     if (include_managed_zai_provider) {
-        nlohmann::json zai = have_managed_zai_base ? managed_zai_base : nlohmann::json::object();
-        zai["name"] = managed_zai_provider_name;
-        if (!zai.contains("base-url") || !zai["base-url"].is_string() || zai["base-url"].get<std::string>().empty()) {
-            zai["base-url"] = "https://api.z.ai/api/coding/paas/v4";
+        YAML::Node zai = managed_zai_base ? *managed_zai_base : YAML::Node(YAML::NodeType::Map);
+        zai["name"] = string_node(managed_zai_provider_name);
+        const auto base_url = scalar_at(zai, "base-url");
+        if (!base_url || base_url->empty()) {
+            zai["base-url"] = string_node("https://api.z.ai/api/coding/paas/v4");
         }
 
         std::set<std::string> seen;
-        std::vector<nlohmann::json> keys;
-        for (const auto& j : parse_api_key_entries(zai)) {
-            const auto k = j["api-key"].get<std::string>();
-            if (seen.insert(k).second) keys.push_back(j);
-        }
-        for (const auto& k : zai_api_keys) {
-            if (!k.empty() && seen.insert(k).second) {
-                keys.push_back(nlohmann::json::object({{"api-key", k}}));
-            }
-        }
-        if (!keys.empty()) {
-            zai["api-key-entries"] = nlohmann::json::array();
-            for (const auto& j : keys) {
-                zai["api-key-entries"].push_back(j);
-            }
-            merged.push_back(zai);
+        YAML::Node keys = collect_api_key_entries(zai, seen);
+        for (const auto& key : zai_api_keys) append_api_key_entry(keys, seen, key);
+        if (keys.size() > 0) {
+            zai["api-key-entries"] = keys;
+            providers.push_back(zai);
         }
     }
 
-    if (!merged.empty()) {
-        root["openai-compatibility"] = merged;
+    if (providers.size() > 0) {
+        root["openai-compatibility"] = providers;
     } else {
-        root.erase("openai-compatibility");
+        root.remove("openai-compatibility");
+    }
+
+    std::string emit_error;
+    const auto yaml = to_yaml(root, emit_error);
+    if (!yaml) {
+        result.ok = false;
+        result.error = "failed to render merged config: " + emit_error;
+        return result;
     }
 
     std::ofstream out(output_path, std::ios::trunc);
@@ -604,7 +432,7 @@ ComposeConfigResult ConfigComposer::compose_runtime_config(
         return result;
     }
 
-    out << to_yaml_like(root);
+    out << *yaml;
     if (!out.good()) {
         result.ok = false;
         result.error = "failed to write merged config";
