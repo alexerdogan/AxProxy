@@ -1,10 +1,12 @@
 [Unit]
-Description=AxProxy Linux Service
-After=network.target
+Description=AxProxy local API gateway
 
 [Service]
 Type=simple
 ExecStart=%h/.local/bin/axproxy start --foreground
+ExecReload=/bin/kill -HUP $MAINPID
+# Only the daemon gets SIGTERM: it lets running requests finish, then stops the backend.
+KillMode=mixed
 Restart=on-failure
 RestartSec=2
 
