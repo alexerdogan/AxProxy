@@ -22,19 +22,21 @@ RewriteResult post(const std::string& path, const std::string& body, const Rewri
 }
 
 void test_routing() {
-    auto r = ThinkingProxyLogic::rewrite_request("GET", "/auth/cli-login?foo=1", "", kVercelOff);
-    CHECK(r.target == ForwardTarget::Redirect);
-    CHECK(r.redirect_location == "https://ampcode.com/auth/cli-login?foo=1");
+    // Every path goes to the backend unchanged.
+    for (const std::string path : {"/auth/cli-login?foo=1", "/provider/test", "/dashboard", "/v1beta/models", "/"}) {
+        const auto r = ThinkingProxyLogic::rewrite_request("GET", path, "", kVercelOff);
+        CHECK(r.target == ForwardTarget::Backend);
+        CHECK(r.path == path);
+    }
 
-    r = ThinkingProxyLogic::rewrite_request("GET", "/provider/test", "", kVercelOff);
-    CHECK(r.path == "/api/provider/test");
-    CHECK(r.target == ForwardTarget::Backend);
-
-    r = ThinkingProxyLogic::rewrite_request("GET", "/dashboard", "", kVercelOff);
-    CHECK(r.target == ForwardTarget::Amp);
+    // Bodies are rewritten on the inference paths only.
+    const std::string aliased = R"({"model":"ghcp-son-46","messages":[]})";
+    CHECK(parse(post("/api/provider/anthropic/v1/messages", aliased).body)["model"] == "claude-sonnet-4.6");
+    CHECK(post("/v0/management/config", aliased).body == aliased);
+    CHECK(post("/api/v1/messages", aliased).body == aliased);
 
     const VercelGatewayConfig vercel{true, "k"};
-    r = ThinkingProxyLogic::rewrite_request("POST", "/v1/messages", R"({"model":"claude-sonnet-4-6","messages":[]})", vercel);
+    auto r = ThinkingProxyLogic::rewrite_request("POST", "/v1/messages", R"({"model":"claude-sonnet-4-6","messages":[]})", vercel);
     CHECK(r.target == ForwardTarget::Vercel);
     CHECK(r.path == "/v1/messages");
 

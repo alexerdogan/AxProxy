@@ -29,7 +29,6 @@ ProxySettings load_proxy_settings(const RuntimeContext& ctx) {
     settings.api_keys = ctx.local_client_api_keys;
     settings.vercel.enabled = ctx.config.get_bool("vercel.enabled", false);
     settings.vercel.api_key = ctx.config.get("vercel.api_key", "");
-    settings.amp_api_key = trim(ctx.config.get("amp.api_key", ""));
     settings.rewrite = load_rewrite_options(ctx.config);
     settings.timeouts.connect_ms = ctx.config.get_int("proxy.upstream_connect_timeout_ms", settings.timeouts.connect_ms, 100, 600000);
     settings.timeouts.idle_ms = ctx.config.get_int("proxy.upstream_idle_timeout_ms", settings.timeouts.idle_ms, 1000, 86400000);

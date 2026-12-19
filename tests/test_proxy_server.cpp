@@ -471,7 +471,7 @@ void test_paused_backend(FakeBackend& backend, ProxyUnderTest& proxy, axproxy::P
     CHECK(elapsed >= 250ms && elapsed < 2s);
 
     // Local responses don't wait for the backend.
-    CHECK(status_line(exchange(proxy.port(), request("GET", "/auth/cli-login", "", {kAuth}))) == "HTTP/1.1 302 Found");
+    CHECK(status_line(exchange(proxy.port(), request("GET", "/v1/models", "", {}))) == "HTTP/1.1 401 Unauthorized");
     proxy.server().resume_backend();
     proxy.server().update_settings(settings);
     CHECK(status_line(exchange(proxy.port(), request("GET", "/v1/models", "", {kAuth}))) == "HTTP/1.1 200 OK");
@@ -511,12 +511,17 @@ void test_drain_aborts_stuck_requests(FakeBackend& backend, ProxyUnderTest& prox
     proxy.server().update_settings(settings);
 }
 
-void test_local_responses(ProxyUnderTest& proxy) {
-    auto response = exchange(proxy.port(), request("GET", "/auth/cli-login?x=1", "", {kAuth}));
-    CHECK(status_line(response) == "HTTP/1.1 302 Found");
-    CHECK(response.find("\r\nLocation: https://ampcode.com/auth/cli-login?x=1\r\n") != std::string::npos);
+void test_every_path_reaches_the_backend(FakeBackend& backend, ProxyUnderTest& proxy) {
+    for (const std::string path : {"/auth/cli-login?x=1", "/v1beta/models", "/api/user", "/"}) {
+        const auto before = backend.request_count();
+        CHECK(status_line(exchange(proxy.port(), request("GET", path, "", {kAuth}))) == "HTTP/1.1 200 OK");
+        CHECK(backend.request_count() == before + 1);
+        CHECK(axproxy::starts_with(backend.last_request().head, "GET " + path + " HTTP/1.1\r\n"));
+    }
+}
 
-    response = exchange(proxy.port(),
+void test_local_responses(ProxyUnderTest& proxy) {
+    auto response = exchange(proxy.port(),
         "POST /v1/messages HTTP/1.1\r\nHost: x\r\n" + kAuth + "\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
     CHECK(status_line(response) == "HTTP/1.1 411 Length Required");
 
@@ -557,7 +562,8 @@ int main() {
             test_waits_for_a_restarting_backend(proxy, settings);
             test_paused_backend(backend, proxy, settings);
             test_drain_aborts_stuck_requests(backend, proxy, settings);
-            test_local_responses(proxy);
+            test_every_path_reaches_the_backend(backend, proxy);
+    test_local_responses(proxy);
         }
         test_listen_reports_a_busy_port();
     } catch (const std::exception& e) {

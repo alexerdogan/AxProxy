@@ -19,8 +19,6 @@ struct ProxySettings {
     // Keys clients present as a Bearer token or x-api-key; empty disables authentication.
     std::vector<std::string> api_keys;
     VercelGatewayConfig vercel;
-    // Sent to ampcode.com in place of the client's local key; empty sends no credential.
-    std::string amp_api_key;
     RewriteOptions rewrite;
     UpstreamTimeouts timeouts;
 };

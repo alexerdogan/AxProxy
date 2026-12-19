@@ -1,5 +1,4 @@
 #include "axproxy/http_proxy_server.hpp"
-#include "axproxy/amp_forwarder.hpp"
 #include "axproxy/backend_forwarder.hpp"
 #include "axproxy/http_request_parser.hpp"
 #include "axproxy/http_utils.hpp"
@@ -92,8 +91,6 @@ struct HttpProxyServer::State {
     explicit State(ProxySettings s) : settings(std::move(s)) {
         forwarders[static_cast<size_t>(ForwardTarget::Backend)] =
             std::make_unique<BackendForwarder>(settings.backend_port, settings.timeouts);
-        forwarders[static_cast<size_t>(ForwardTarget::Amp)] =
-            std::make_unique<AmpForwarder>(settings.api_keys, settings.amp_api_key, settings.timeouts);
         if (settings.vercel.is_active()) {
             forwarders[static_cast<size_t>(ForwardTarget::Vercel)] =
                 std::make_unique<VercelForwarder>(settings.vercel.api_key, settings.timeouts);
@@ -312,13 +309,6 @@ void HttpProxyServer::serve(int client_fd, Shared& shared) {
 
     const auto rewritten = ThinkingProxyLogic::rewrite_request(
         request.method, request.path, request.body, state->settings.vercel, state->settings.rewrite);
-
-    if (rewritten.target == ForwardTarget::Redirect) {
-        const std::string resp = "HTTP/1.1 302 Found\r\nLocation: " + rewritten.redirect_location +
-                                 "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        send_all(client_fd, resp);
-        return;
-    }
 
     struct BackendScope {
         Shared* shared = nullptr;

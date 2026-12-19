@@ -1,4 +1,3 @@
-#include "axproxy/amp_forwarder.hpp"
 #include "axproxy/http_request_parser.hpp"
 #include "axproxy/http_utils.hpp"
 #include "axproxy/model_alias_mapper.hpp"
@@ -86,16 +85,12 @@ void test_is_claude_model_json() {
     CHECK(!axproxy::ThinkingTransformer::is_claude_model({{"model", "gpt-4o"}}));
 }
 
-void test_vercel_and_redirect_routing() {
+void test_vercel_routing() {
     const axproxy::VercelGatewayConfig vercel{true, "test-key"};
     const nlohmann::json body = {{"model", "claude-sonnet-4"}, {"messages", nlohmann::json::array()}};
     auto result = axproxy::ThinkingProxyLogic::rewrite_request("POST", "/v1/messages", body.dump(), vercel);
     CHECK(result.target == axproxy::ForwardTarget::Vercel);
     CHECK(result.path == "/v1/messages");
-
-    result = axproxy::ThinkingProxyLogic::rewrite_request("GET", "/auth/cli-login/github", "", {});
-    CHECK(result.target == axproxy::ForwardTarget::Redirect);
-    CHECK(axproxy::starts_with(result.redirect_location, "https://ampcode.com/auth/cli-login"));
 }
 
 void test_reason_phrases_and_headers() {
@@ -126,25 +121,6 @@ void test_client_disconnected() {
     ::close(fds[1]);
     CHECK(axproxy::client_disconnected(fds[0]));
     ::close(fds[0]);
-}
-
-void test_amp_headers_never_carry_the_local_key() {
-    axproxy::HttpRequest request;
-    request.headers = {
-        {"Authorization", "Bearer local-key"},
-        {"X-Api-Key", "local-key"},
-        {"Content-Type", "application/json"},
-        {"Connection", "keep-alive"},
-        {"Host", "localhost:8317"},
-    };
-    CHECK(axproxy::AmpForwarder({"local-key"}).build_upstream_headers(request) == (Strings{"Content-Type: application/json"}));
-    CHECK(axproxy::AmpForwarder({"local-key"}, "amp-secret").build_upstream_headers(request) ==
-          (Strings{"Content-Type: application/json", "Authorization: Bearer amp-secret"}));
-
-    // A client that brings its own ampcode.com token keeps it.
-    request.headers = {{"x-api-key", "local-key"}, {"Authorization", "Bearer users-amp-token"}};
-    CHECK(axproxy::AmpForwarder({"local-key"}, "amp-secret").build_upstream_headers(request) ==
-          (Strings{"Authorization: Bearer users-amp-token"}));
 }
 
 void test_vercel_headers() {
@@ -189,7 +165,6 @@ void test_settings_from_runtime_config() {
     axproxy::RuntimeContext ctx;
     ctx.backend_port = 18999;
     ctx.local_client_api_keys = {"k"};
-    ctx.config.set("amp.api_key", " amp ");
     ctx.config.set("proxy.upstream_connect_timeout_ms", "2500");
     ctx.config.set("proxy.upstream_idle_timeout_ms", "abc");
     ctx.config.set("vercel.enabled", "yes");
@@ -197,7 +172,6 @@ void test_settings_from_runtime_config() {
     const auto settings = axproxy::load_proxy_settings(ctx);
     CHECK(settings.backend_port == 18999);
     CHECK(settings.api_keys == (Strings{"k"}));
-    CHECK(settings.amp_api_key == "amp");
     CHECK(settings.timeouts.connect_ms == 2500);
     CHECK(settings.timeouts.idle_ms == 600000);
     CHECK(settings.vercel.is_active());
@@ -266,11 +240,10 @@ int main() {
         test_thinking_transformer_json();
         test_strip_cache_control_json();
         test_is_claude_model_json();
-        test_vercel_and_redirect_routing();
+        test_vercel_routing();
         test_reason_phrases_and_headers();
         test_client_disconnected();
-        test_amp_headers_never_carry_the_local_key();
-        test_vercel_headers();
+            test_vercel_headers();
         test_settings_from_runtime_config();
         test_parse_header_trimming();
         test_parse_body_truncation();

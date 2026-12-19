@@ -39,7 +39,6 @@ add_library(axproxy_core STATIC
     src/http_request_parser.cpp
     src/curl_relay.cpp
     src/backend_forwarder.cpp
-    src/amp_forwarder.cpp
     src/vercel_forwarder.cpp
     src/http_proxy_server.cpp
     src/proxy_settings.cpp

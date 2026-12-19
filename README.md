@@ -1,6 +1,6 @@
 # AxProxy
 
-AxProxy is a Linux daemon and CLI that runs an authenticated local gateway on `127.0.0.1` in front of a CLIProxyAPI backend (`cli-proxy-api-plus`). It starts and supervises the backend, builds the backend's configuration from your settings and stored accounts, applies configuration changes while it runs, and adjusts requests on the way through (model aliases, thinking budgets, Amp CLI routes).
+AxProxy is a Linux daemon and CLI that runs an authenticated local gateway on `127.0.0.1` in front of a CLIProxyAPI backend (`cli-proxy-api-plus`). It starts and supervises the backend, builds the backend's configuration from your settings and stored accounts, applies configuration changes while it runs, and adjusts requests on the way through (model aliases and thinking budgets).
 
 ## Requirements
 
@@ -66,11 +66,10 @@ axproxy start --foreground       # attached to the terminal
 - Base URL: `http://127.0.0.1:8317` (OpenAI-compatible clients use `http://127.0.0.1:8317/v1`)
 - API key: the output of `axproxy config get proxy.local_api_key`, generated on first start. Clients send it as `Authorization: Bearer <key>` or `x-api-key: <key>`.
 
-Requests are routed by path:
+Every request goes to the backend, which answers 404 for paths it does not serve. On the way:
 
-- `/v1/...`, `/api/v1/...` and `/api/provider/...` (also `/provider/...`) go to the backend. Model aliases and thinking settings are applied to JSON `POST` bodies on the way.
-- `/auth/cli-login` is redirected to ampcode.com, and every other path is forwarded to ampcode.com for the Amp CLI. The local key is never sent to ampcode.com; set `amp.api_key` to send your Amp key instead.
-- With the Vercel AI Gateway enabled, requests for Claude models go to the gateway instead of the backend.
+- Model aliases and thinking settings are applied to JSON `POST` bodies on `/v1/...` and `/api/provider/...`. Other paths, such as the backend's management API, are forwarded untouched.
+- With the Vercel AI Gateway enabled (`vercel.enabled` and `vercel.api_key`), JSON `POST` requests on those paths for Claude models go to the gateway instead, unless the model name is an alias.
 
 ## Commands
 
@@ -120,7 +119,6 @@ The daemon applies changes by itself. It watches `runtime.conf`, `auth.db` and t
 | `thinking.max_tokens` | `32000` | Upper limit for `max_tokens` when a `-thinking-<budget>` model suffix sets a thinking budget |
 | `thinking.adaptive_models` | `opus-4-6,opus-4.6,opus-4-7,opus-4.7` | Model name fragments that get adaptive thinking instead of a fixed budget |
 | `model.aliases` | `ghcp-op-46=claude-opus-4.6,ghcp-son-46=claude-sonnet-4.6,ghcp-haik-45=claude-haiku-4.5` | Model names to rewrite, as comma-separated `alias=model` pairs. An empty value turns the built-in aliases off. |
-| `amp.api_key` | empty | Amp key sent to ampcode.com in place of the local key |
 | `vercel.enabled`, `vercel.api_key` | `false`, empty | Send Claude model requests to the Vercel AI Gateway with this key |
 
 ## Accounts

@@ -8,10 +8,8 @@ namespace axproxy {
 
 enum class ForwardTarget {
     Backend = 0,
-    Amp = 1,
-    Vercel = 2,
-    Redirect = 3,
-    Count = 4,
+    Vercel = 1,
+    Count = 2,
 };
 
 struct VercelGatewayConfig {
@@ -27,7 +25,6 @@ struct RewriteResult {
     std::string body;
     bool thinking_enabled = false;
     bool matched_alias = false;
-    std::string redirect_location;
 };
 
 class ThinkingProxyLogic {
