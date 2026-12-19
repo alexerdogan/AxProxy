@@ -1,8 +1,9 @@
 #include "axproxy/vercel_forwarder.hpp"
+#include "axproxy/curl_relay.hpp"
 #include "axproxy/http_utils.hpp"
 #include "axproxy/string_utils.hpp"
 
-#include <curl/curl.h>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -13,54 +14,39 @@ constexpr const char* kVercelHost = "ai-gateway.vercel.sh";
 constexpr const char* kAnthropicVersion = "2023-06-01";
 } // namespace
 
-bool VercelForwarder::forward(int client_fd, const HttpRequest& request, const RewriteResult& rewritten) const {
-    CURL* curl = curl_easy_init();
-    if (!curl) return false;
-
-    std::string body;
-    std::vector<std::string> raw_headers;
-    struct curl_slist* hl = nullptr;
+std::vector<std::string> VercelForwarder::build_upstream_headers(const HttpRequest& request, bool thinking_enabled) const {
+    std::vector<std::string> out;
     std::optional<std::string> existing_beta;
-
-    for (const auto& [k, v] : request.headers) {
-        const auto lower = lowercase(k);
-        if (lower == "host" || lower == "content-length" || lower == "connection" ||
-            lower == "transfer-encoding" || lower == "authorization" || lower == "x-api-key") continue;
-        if (lower == "anthropic-beta") { existing_beta = v; continue; }
-        hl = curl_slist_append(hl, (k + ": " + v).c_str());
+    bool has_version = false;
+    bool has_content_type = false;
+    for (const auto& [name, value] : request.headers) {
+        const auto lower = lowercase(name);
+        if (lower == "host" || lower == "content-length" || lower == "expect" || is_hop_by_hop_header(lower) ||
+            lower == "authorization" || lower == "x-api-key") continue;
+        if (lower == "anthropic-beta") { existing_beta = value; continue; }
+        if (lower == "anthropic-version") has_version = true;
+        if (lower == "content-type") has_content_type = true;
+        out.push_back(name + ": " + value);
     }
 
     std::vector<std::pair<std::string, std::string>> beta_headers;
-    append_anthropic_beta(beta_headers, existing_beta, rewritten.thinking_enabled);
-    for (const auto& [k, v] : beta_headers) hl = curl_slist_append(hl, (k + ": " + v).c_str());
+    append_anthropic_beta(beta_headers, existing_beta, thinking_enabled);
+    for (const auto& [name, value] : beta_headers) out.push_back(name + ": " + value);
 
-    hl = curl_slist_append(hl, (std::string("x-api-key: ") + api_key_).c_str());
-    hl = curl_slist_append(hl, (std::string("anthropic-version: ") + kAnthropicVersion).c_str());
-    hl = curl_slist_append(hl, "content-type: application/json");
-    hl = curl_slist_append(hl, (std::string("Host: ") + kVercelHost).c_str());
+    out.push_back("x-api-key: " + api_key_);
+    if (!has_version) out.push_back(std::string("anthropic-version: ") + kAnthropicVersion);
+    if (!has_content_type) out.push_back("content-type: application/json");
+    return out;
+}
 
-    const std::string url = std::string("https://") + kVercelHost + rewritten.path;
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, request.method.c_str());
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hl);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, rewritten.body.c_str());
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(rewritten.body.size()));
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
-    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, curl_header_cb);
-    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &raw_headers);
-
-    CURLcode rc = curl_easy_perform(curl);
-    long status = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    curl_slist_free_all(hl);
-    curl_easy_cleanup(curl);
-
-    if (rc != CURLE_OK) return false;
-
-    auto out_headers = parse_curl_response_headers(raw_headers);
-    auto response = build_http_response(static_cast<int>(status), out_headers, body);
-    return send_all(client_fd, response.data(), response.size()) >= 0;
+ForwardResult VercelForwarder::forward(int client_fd, const HttpRequest& request, const RewriteResult& rewritten) const {
+    CurlRelayRequest relay;
+    relay.method = request.method;
+    relay.url = std::string("https://") + kVercelHost + rewritten.path;
+    relay.headers = build_upstream_headers(request, rewritten.thinking_enabled);
+    relay.body = rewritten.body;
+    relay.timeouts = timeouts_;
+    return curl_relay(client_fd, relay);
 }
 
 } // namespace axproxy

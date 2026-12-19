@@ -1,4 +1,5 @@
 #include "axproxy/config_composer.hpp"
+#include "test_support.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -7,8 +8,8 @@
 int main() {
     namespace fs = std::filesystem;
 
-    const fs::path tmp = fs::temp_directory_path() / "axproxy_config_composer_validation";
-    fs::create_directories(tmp);
+    axproxy::test::TempHome home;
+    const fs::path tmp = home.path();
 
     const fs::path base = tmp / "base.yaml";
     const fs::path merged = tmp / "merged.yaml";

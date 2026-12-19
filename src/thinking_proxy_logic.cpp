@@ -12,7 +12,8 @@ RewriteResult ThinkingProxyLogic::rewrite_request(
     const std::string& method,
     const std::string& path,
     const std::string& body,
-    const VercelGatewayConfig& vercel_config
+    const VercelGatewayConfig& vercel_config,
+    const RewriteOptions& options
 ) {
     RewriteResult result;
     result.path = path;
@@ -45,22 +46,23 @@ RewriteResult ThinkingProxyLogic::rewrite_request(
             return result;
         }
 
-        auto alias = ModelAliasMapper::rewrite_model_if_alias(j);
+        const auto alias = ModelAliasMapper::rewrite_model_if_alias(j, options.model_aliases);
         result.matched_alias = alias.matched_alias;
 
-        auto thinking = ThinkingTransformer::transform(j);
+        const auto thinking = ThinkingTransformer::transform(j, options.thinking);
         result.thinking_enabled = thinking.thinking_enabled;
 
-        ThinkingTransformer::strip_cache_control(j);
+        bool modified = alias.matched_alias || thinking.modified;
+        if (options.strip_cache_control && ThinkingTransformer::strip_cache_control(j)) modified = true;
+
+        // Untouched requests keep the client's exact bytes; serializing again would reorder keys.
+        if (modified) result.body = j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 
         if (vercel_config.is_active() && ThinkingTransformer::is_claude_model(j) && !result.matched_alias) {
-            result.body = j.dump();
             result.target = ForwardTarget::Vercel;
             result.path = "/v1/messages";
             return result;
         }
-
-        result.body = j.dump();
     }
 
     result.target = ForwardTarget::Backend;

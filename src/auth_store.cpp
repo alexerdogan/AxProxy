@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <fstream>
+#include <string>
 
 namespace axproxy {
 
@@ -97,21 +98,14 @@ bool AuthStore::load() {
 
 bool AuthStore::save() const {
     ensure_runtime_dirs();
-    std::ofstream out(auth_db_path(), std::ios::trunc);
-    if (!out.is_open()) {
-        return false;
-    }
-
+    std::string content;
     for (const auto& account : accounts_) {
-        out << escape_field(account.provider) << "|"
-            << escape_field(account.label) << "|"
-            << escape_field(account.token) << "|"
-            << (account.is_disabled ? "1" : "0") << "\n";
+        content += escape_field(account.provider) + "|" +
+                   escape_field(account.label) + "|" +
+                   escape_field(account.token) + "|" +
+                   (account.is_disabled ? "1" : "0") + "\n";
     }
-
-    out.close();
-    ensure_private_file_permissions(auth_db_path());
-    return true;
+    return write_file_atomic(auth_db_path(), content);
 }
 
 void AuthStore::upsert(const AuthAccount& account) {
@@ -199,13 +193,11 @@ std::unordered_map<std::string, size_t> AuthStore::load_cursors() const {
 
 void AuthStore::save_cursors() const {
     ensure_runtime_dirs();
-    std::ofstream out(auth_cursor_path(), std::ios::trunc);
-    if (!out.is_open()) return;
+    std::string content;
     for (const auto& [provider, cursor] : rr_cursor_by_provider_) {
-        out << escape_field(provider) << "|" << cursor << "\n";
+        content += escape_field(provider) + "|" + std::to_string(cursor) + "\n";
     }
-    out.close();
-    ensure_private_file_permissions(auth_cursor_path());
+    write_file_atomic(auth_cursor_path(), content);
 }
 
 } // namespace axproxy

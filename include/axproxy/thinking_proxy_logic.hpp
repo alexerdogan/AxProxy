@@ -1,5 +1,7 @@
 #pragma once
 
+#include "axproxy/rewrite_options.hpp"
+
 #include <string>
 
 namespace axproxy {
@@ -34,7 +36,8 @@ public:
         const std::string& method,
         const std::string& path,
         const std::string& body,
-        const VercelGatewayConfig& vercel_config
+        const VercelGatewayConfig& vercel_config,
+        const RewriteOptions& options = RewriteOptions{}
     );
 };
 

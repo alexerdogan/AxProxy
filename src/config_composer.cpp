@@ -3,7 +3,9 @@
 #include <yaml-cpp/yaml.h>
 
 #include <cstddef>
+#include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <optional>
 #include <set>
 #include <string>
@@ -25,7 +27,12 @@ constexpr const char* kNonPlainTag = "!";
 std::optional<YAML::Node> load_yaml_mapping(const std::string& path, std::string& error) {
     std::ifstream in(path);
     if (!in.is_open()) {
-        return YAML::Node(YAML::NodeType::Map);
+        std::error_code ec;
+        if (!std::filesystem::exists(path, ec)) {
+            return YAML::Node(YAML::NodeType::Map);
+        }
+        error = path + ": cannot be read";
+        return std::nullopt;
     }
 
     YAML::Node root;
@@ -117,6 +124,21 @@ std::optional<std::string> to_yaml(const YAML::Node& root, std::string& error) {
     return std::string(out.c_str()) + "\n";
 }
 
+std::optional<std::string> read_file(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) return std::nullopt;
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+std::string restart_relevant_settings(const YAML::Node& root) {
+    YAML::Node subset(YAML::NodeType::Map);
+    for (const char* key : {"host", "port", "tls", "auth-dir"}) {
+        if (const auto value = find_key(root, key)) subset[key] = YAML::Clone(*value);
+    }
+    std::string error;
+    return to_yaml(subset, error).value_or("");
+}
+
 void merge_openai_compatibility(YAML::Node& providers, const YAML::Node& user_providers) {
     std::unordered_map<std::string, std::size_t> index;
     for (std::size_t i = 0; i < providers.size(); ++i) {
@@ -199,10 +221,56 @@ void append_api_key_entry(YAML::Node& entries, std::set<std::string>& seen, cons
     entries.push_back(entry);
 }
 
+// The backend stores its identity as server.server-id in the config file it
+// runs from. Carrying it over keeps that identity when the file is rewritten.
+void carry_over_server_id(YAML::Node& root, const std::string& previous_path) {
+    const auto server = find_key(root, "server");
+    if (server && (!server->IsMap() || find_key(*server, "server-id"))) return;
+
+    std::string error;
+    const auto previous = load_yaml_mapping(previous_path, error);
+    if (!previous) return;
+    const auto previous_server = find_key(*previous, "server");
+    if (!previous_server || !previous_server->IsMap()) return;
+    const auto id = find_key(*previous_server, "server-id");
+    if (!id || !id->IsScalar() || id->Scalar().empty()) return;
+
+    YAML::Node updated = server ? YAML::Clone(*server) : YAML::Node(YAML::NodeType::Map);
+    updated["server-id"] = YAML::Clone(*id);
+    root["server"] = updated;
+}
+
+// Scalar tags are compared too: a quoted "600" reaches the backend as a string, a plain 600 does not.
+bool same_node(const YAML::Node& a, const YAML::Node& b) {
+    if (a.Type() != b.Type()) return false;
+    switch (a.Type()) {
+    case YAML::NodeType::Scalar:
+        return a.Scalar() == b.Scalar() && a.Tag() == b.Tag();
+    case YAML::NodeType::Sequence: {
+        if (a.size() != b.size()) return false;
+        auto other = b.begin();
+        for (auto it = a.begin(); it != a.end(); ++it, ++other) {
+            if (!same_node(*it, *other)) return false;
+        }
+        return true;
+    }
+    case YAML::NodeType::Map:
+        if (a.size() != b.size()) return false;
+        for (const auto& kv : a) {
+            if (!kv.first.IsScalar()) return false;
+            const auto other = find_key(b, kv.first.Scalar());
+            if (!other || !same_node(kv.second, *other)) return false;
+        }
+        return true;
+    default:
+        return true;
+    }
+}
+
 } // namespace
 
 ComposeConfigResult ConfigComposer::compose_runtime_config(
-    const std::string& bundled_config_path,
+    const std::string& base_config_path,
     const std::optional<std::string>& user_config_path,
     const std::vector<std::string>& reserved_provider_ids,
     const std::vector<std::string>& disabled_oauth_provider_keys,
@@ -213,19 +281,20 @@ ComposeConfigResult ConfigComposer::compose_runtime_config(
     bool include_managed_zai_provider,
     const std::string& managed_zai_provider_name,
     int backend_port,
-    const std::string& output_path
+    const std::string& output_path,
+    bool write_output
 ) {
     ComposeConfigResult result;
 
     std::string parse_error;
-    const auto bundled_root = load_yaml_mapping(bundled_config_path, parse_error);
-    if (!bundled_root) {
+    const auto base_root = load_yaml_mapping(base_config_path, parse_error);
+    if (!base_root) {
         result.ok = false;
-        result.error = "failed to parse bundled config: " + parse_error;
+        result.error = "failed to parse base config: " + parse_error;
         return result;
     }
 
-    YAML::Node root = *bundled_root;
+    YAML::Node root = *base_root;
     bool has_user_config = false;
 
     if (user_config_path.has_value()) {
@@ -340,6 +409,8 @@ ComposeConfigResult ConfigComposer::compose_runtime_config(
         }
     }
 
+    result.backend_restart_settings = restart_relevant_settings(root);
+
     const bool needs_merged_config = has_user_config ||
         normalized_defaults ||
         !disabled_oauth_provider_keys.empty() ||
@@ -350,7 +421,7 @@ ComposeConfigResult ConfigComposer::compose_runtime_config(
 
     if (!needs_merged_config) {
         result.ok = true;
-        result.active_config_path = bundled_config_path;
+        result.active_config_path = base_config_path;
         return result;
     }
 
@@ -417,6 +488,8 @@ ComposeConfigResult ConfigComposer::compose_runtime_config(
         root.remove("openai-compatibility");
     }
 
+    carry_over_server_id(root, output_path);
+
     std::string emit_error;
     const auto yaml = to_yaml(root, emit_error);
     if (!yaml) {
@@ -425,26 +498,78 @@ ComposeConfigResult ConfigComposer::compose_runtime_config(
         return result;
     }
 
-    std::ofstream out(output_path, std::ios::trunc);
-    if (!out.is_open()) {
-        result.ok = false;
-        result.error = "failed to open merged config output path";
-        return result;
+    // Rewriting an unchanged config would still make the backend's file watcher reload.
+    const auto previous = write_output ? read_file(output_path) : std::nullopt;
+    if (write_output && (!previous || (*previous != *yaml && !same_config(*previous, *yaml)))) {
+        std::string write_error;
+        if (!write_file_atomic(output_path, *yaml, &write_error)) {
+            result.ok = false;
+            result.error = "failed to write merged config: " + write_error;
+            return result;
+        }
     }
-
-    out << *yaml;
-    if (!out.good()) {
-        result.ok = false;
-        result.error = "failed to write merged config";
-        return result;
-    }
-
-    out.close();
-    ensure_private_file_permissions(output_path);
 
     result.ok = true;
     result.active_config_path = output_path;
+    result.content = *yaml;
     return result;
+}
+
+namespace {
+
+MergedConfigInspection inspect_root(const YAML::Node& root) {
+    MergedConfigInspection inspection;
+    if (!root.IsMap()) {
+        inspection.error = "top-level YAML value is not a mapping";
+        return inspection;
+    }
+    inspection.parsed = true;
+
+    if (const auto port = find_key(root, "port"); port && port->IsScalar() && port->Tag() == kPlainTag) {
+        try {
+            inspection.port = port->as<int>();
+        } catch (const YAML::Exception&) {
+        }
+    }
+    if (const auto keys = find_key(root, "api-keys"); keys && keys->IsSequence()) {
+        for (const auto& key : *keys) {
+            if (key.IsScalar()) inspection.api_keys.push_back(key.Scalar());
+        }
+    }
+    if (const auto dir = find_key(root, "auth-dir"); dir && dir->IsScalar()) {
+        inspection.auth_dir = dir->Scalar();
+    }
+    return inspection;
+}
+
+} // namespace
+
+bool ConfigComposer::same_config(const std::string& a, const std::string& b) {
+    try {
+        return same_node(YAML::Load(a), YAML::Load(b));
+    } catch (const YAML::Exception&) {
+        return false;
+    }
+}
+
+MergedConfigInspection ConfigComposer::inspect_config(const std::string& path) {
+    try {
+        return inspect_root(YAML::LoadFile(path));
+    } catch (const YAML::Exception& e) {
+        MergedConfigInspection inspection;
+        inspection.error = e.what();
+        return inspection;
+    }
+}
+
+MergedConfigInspection ConfigComposer::inspect_config_text(const std::string& yaml) {
+    try {
+        return inspect_root(YAML::Load(yaml));
+    } catch (const YAML::Exception& e) {
+        MergedConfigInspection inspection;
+        inspection.error = e.what();
+        return inspection;
+    }
 }
 
 } // namespace axproxy

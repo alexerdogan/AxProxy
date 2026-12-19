@@ -7,12 +7,13 @@ namespace axproxy {
 
 class BackendForwarder : public Forwarder {
 public:
-    explicit BackendForwarder(uint16_t backend_port) : backend_port_(backend_port) {}
-    bool forward(int client_fd, const HttpRequest& request, const RewriteResult& rewritten) const override;
+    explicit BackendForwarder(uint16_t backend_port, UpstreamTimeouts timeouts = {})
+        : backend_port_(backend_port), timeouts_(timeouts) {}
+    ForwardResult forward(int client_fd, const HttpRequest& request, const RewriteResult& rewritten) const override;
 
 private:
-    bool stream(int client_fd, const HttpRequest& request, const RewriteResult& rewritten, bool retry_with_api_prefix) const;
     uint16_t backend_port_;
+    UpstreamTimeouts timeouts_;
 };
 
 } // namespace axproxy

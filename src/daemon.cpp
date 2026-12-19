@@ -1,258 +1,386 @@
 #include "axproxy/daemon.hpp"
 #include "axproxy/backend_probe.hpp"
 #include "axproxy/http_proxy_server.hpp"
+#include "axproxy/http_utils.hpp"
+#include "axproxy/logger.hpp"
 #include "axproxy/paths.hpp"
+#include "axproxy/pid_file.hpp"
 #include "axproxy/process_manager.hpp"
+#include "axproxy/proxy_settings.hpp"
 #include "axproxy/runtime_context.hpp"
-#include "axproxy/string_utils.hpp"
+#include "axproxy/version.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
-#include <cstdint>
 #include <csignal>
-#include <filesystem>
-#include <fstream>
-#include <memory>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
 #include <optional>
-#include <sstream>
 #include <string>
-#include <sys/wait.h>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
+#include <vector>
 
 namespace axproxy {
 
 namespace {
+
+using Clock = std::chrono::steady_clock;
+using std::chrono::milliseconds;
+
+constexpr int kMaxRetryDelayMs = 30000;
+
 std::atomic<Daemon*> g_daemon{nullptr};
 
-std::string fingerprint_secret(const std::string& secret) {
-    if (secret.empty()) return "0";
-    // FNV-1a 64-bit for deterministic, low-collision fingerprinting
-    uint64_t hash = 14695981039346656037ULL;
-    for (unsigned char c : secret) {
-        hash ^= c;
-        hash *= 1099511628211ULL;
-    }
-    return std::to_string(secret.size()) + ":" + std::to_string(hash);
+void on_signal(int signal) {
+    if (Daemon* daemon = g_daemon.load()) daemon->handle_signal(signal);
 }
 
-void signal_handler(int signal) {
-    Daemon* d = g_daemon.load(std::memory_order_acquire);
-    if (d) d->handle_signal(signal);
+struct Timings {
+    int startup_timeout_ms = 15000;
+    int shutdown_grace_ms = 5000;
+    int restart_drain_ms = 30000;
+    int backend_stop_grace_ms = 5000;
+};
+
+Timings load_timings(const ConfigStore& config) {
+    Timings t;
+    t.startup_timeout_ms = config.get_int("daemon.startup_timeout_ms", t.startup_timeout_ms, 1000, 600000);
+    t.shutdown_grace_ms = config.get_int("daemon.shutdown_grace_ms", t.shutdown_grace_ms, 0, 600000);
+    t.restart_drain_ms = config.get_int("daemon.restart_drain_ms", t.restart_drain_ms, 0, 3600000);
+    t.backend_stop_grace_ms = config.get_int("backend.stop_grace_ms", t.backend_stop_grace_ms, 100, 600000);
+    return t;
 }
 
 std::string join_args(const std::vector<std::string>& args) {
-    std::ostringstream out;
-    for (size_t i = 0; i < args.size(); ++i) {
-        if (i > 0) out << ' ';
-        out << args[i];
+    std::string out;
+    for (const auto& arg : args) {
+        if (!out.empty()) out += ' ';
+        out += arg;
     }
-    return out.str();
+    return out;
 }
-} // namespace
 
-int Daemon::run_foreground() {
-    ensure_runtime_dirs();
-    g_daemon.store(this, std::memory_order_release);
-    std::signal(SIGINT, signal_handler);
-    std::signal(SIGTERM, signal_handler);
+// Atomic replacements create a new inode, so the inode is part of the stamp:
+// two writes within one timestamp tick would otherwise look identical.
+std::string file_stamp(const std::string& path) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) return path + "=missing";
+    return path + "=" + std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino) + ":" +
+           std::to_string(st.st_size) + ":" + std::to_string(st.st_mtim.tv_sec) + "." +
+           std::to_string(st.st_mtim.tv_nsec);
+}
 
-    write_pid();
-    std::ofstream log(log_file_path(), std::ios::app);
-    log << "axproxy daemon started\n";
-
-    ProcessManager pm;
-    pid_t backend_pid = -1;
-    std::string applied_fingerprint;
-
-    std::shared_ptr<HttpProxyServer> active_proxy;
-    std::atomic<bool> proxy_cycle_running{false};
-    std::thread proxy_thread;
-
-    auto stop_cycle = [&]() {
-        if (proxy_cycle_running.exchange(false) && proxy_thread.joinable()) {
-            proxy_thread.join();
-        } else if (proxy_thread.joinable()) {
-            proxy_thread.join();
-        }
-        if (backend_pid > 0 && pm.is_running(backend_pid)) {
-            pm.terminate(backend_pid);
-            waitpid(backend_pid, nullptr, 0);
-        }
-        backend_pid = -1;
-        active_proxy.reset();
+std::vector<std::string> watched_file_stamps() {
+    ConfigStore config;
+    config.load();
+    const auto paths = resolve_config_paths(config);
+    return {
+        file_stamp(runtime_config_path().string()),
+        file_stamp(auth_db_path().string()),
+        file_stamp(paths.base_config),
+        file_stamp(paths.user_config.value_or((config_dir() / "config.yaml").string())),
     };
+}
 
-    while (running_.load()) {
-        // Quick mtime check: resolve config paths to determine if reload needed
-        ConfigStore config;
-        config.load();
-        const auto paths = resolve_config_paths(config);
+// Reports startup success or failure to `axproxy start`, which waits on a pipe
+// whose write end it passes in AXPROXY_NOTIFY_FD.
+class StartupNotifier {
+public:
+    StartupNotifier() {
+        const char* value = std::getenv("AXPROXY_NOTIFY_FD");
+        if (value == nullptr) return;
+        char* end = nullptr;
+        const long fd = std::strtol(value, &end, 10);
+        const bool valid = end != value && *end == '\0' && fd > 2 && fd < 65536;
+        ::unsetenv("AXPROXY_NOTIFY_FD");
+        if (valid && ::fcntl(static_cast<int>(fd), F_SETFD, FD_CLOEXEC) == 0) fd_ = static_cast<int>(fd);
+    }
+    ~StartupNotifier() {
+        if (fd_ >= 0) ::close(fd_);
+    }
+    StartupNotifier(const StartupNotifier&) = delete;
+    StartupNotifier& operator=(const StartupNotifier&) = delete;
 
-        const bool backend_dead = backend_pid > 0 && !pm.is_running(backend_pid);
-        const bool files_changed = config_files_changed(paths.base_config, paths.user_config);
-
-        if (!backend_dead && !files_changed && !applied_fingerprint.empty()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(500));
-            continue;
-        }
-
-        last_runtime_mtime_ = safe_mtime(runtime_config_path());
-        last_auth_mtime_ = safe_mtime(auth_db_path());
-        last_base_mtime_ = safe_mtime(paths.base_config);
-        last_user_mtime_ = paths.user_config.has_value() ? safe_mtime(*paths.user_config) : file_time{};
-
-        // Build runtime context (shared with CLI commands)
-        RuntimeContext ctx;
-        std::string build_error;
-        if (!build_runtime_context(ctx, "", build_error)) {
-            log << "failed to compose merged config: " << build_error << "\n";
-            stop_cycle();
-            remove_pid();
-            return 1;
-        }
-
-        // Daemon-specific config
-        const bool vercel_enabled = lowercase(ctx.config.get("vercel.enabled", "false")) == "true" ||
-                                     ctx.config.get("vercel.enabled", "false") == "1";
-        const std::string vercel_api_key = ctx.config.get("vercel.api_key", "");
-        const auto probe_config = load_probe_config(ctx.config);
-
-        const std::string fingerprint = compute_fingerprint(ctx, vercel_enabled, vercel_api_key, probe_config);
-
-        if (backend_dead) {
-            log << "backend died; restarting cycle\n";
-            applied_fingerprint.clear();
-        }
-
-        if (fingerprint != applied_fingerprint) {
-            stop_cycle();
-
-            if (!ctx.backend_executable.empty()) {
-                LaunchSpec spec{ctx.backend_executable, ctx.backend_args};
-                backend_pid = pm.launch(spec);
-                if (backend_pid <= 0) {
-                    log << "failed to launch backend executable: " << ctx.backend_executable << "\n";
-                    remove_pid();
-                    return 1;
-                }
-
-                log << "launched backend pid=" << backend_pid << " cmd=" << ctx.backend_executable;
-                if (!ctx.backend_args.empty()) log << " " << join_args(ctx.backend_args);
-                log << "\n";
-
-                if (!wait_for_backend_ready(backend_pid, static_cast<uint16_t>(ctx.backend_port), probe_config, 4000, log)) {
-                    log << "backend failed readiness probe before proxy startup\n";
-                    pm.terminate(backend_pid);
-                    remove_pid();
-                    return 1;
-                }
-            } else {
-                log << "backend.executable not configured; expecting external backend on port " << ctx.backend_port << "\n";
-            }
-
-            log << "active config: " << ctx.active_config_path << "\n";
-            log << "proxy listening on 127.0.0.1:" << ctx.proxy_port << " forwarding to 127.0.0.1:" << ctx.backend_port << "\n";
-
-            VercelGatewayConfig vercel_config{vercel_enabled, vercel_api_key};
-            active_proxy = std::make_shared<HttpProxyServer>(
-                static_cast<uint16_t>(ctx.proxy_port),
-                static_cast<uint16_t>(ctx.backend_port),
-                vercel_config,
-                ctx.local_client_api_keys);
-            proxy_cycle_running.store(true);
-            auto proxy_ref = active_proxy;
-            proxy_thread = std::thread([proxy_ref, &proxy_cycle_running]() {
-                proxy_ref->run(proxy_cycle_running);
-            });
-
-            applied_fingerprint = fingerprint;
-        }
-
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    void ready() { send("READY\n"); }
+    void failed(std::string message) {
+        std::replace(message.begin(), message.end(), '\n', ' ');
+        send("ERROR " + message + "\n");
     }
 
-    stop_cycle();
-    log << "axproxy daemon stopped\n";
-    remove_pid();
-    return 0;
-}
+private:
+    void send(const std::string& line) {
+        if (fd_ < 0) return;
+        const char* data = line.data();
+        size_t left = line.size();
+        while (left > 0) {
+            const ssize_t n = ::write(fd_, data, left);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            data += n;
+            left -= static_cast<size_t>(n);
+        }
+        ::close(fd_);
+        fd_ = -1;
+    }
 
-std::string Daemon::compute_fingerprint(const RuntimeContext& ctx,
-                                         bool vercel_enabled, const std::string& vercel_api_key,
-                                         const BackendProbeConfig& probe_config) const {
-    std::string auth_fp;
-    if (!ctx.local_client_api_keys.empty())
-        auth_fp += "local:" + fingerprint_secret(ctx.local_client_api_keys[0]) + ";";
-    for (const auto& rec : ctx.custom_provider_auth_records)
-        auth_fp += rec.provider_id + ":" + fingerprint_secret(rec.api_key) + ":" + (rec.is_disabled ? "1" : "0") + ";";
-    for (const auto& key : ctx.zai_api_keys)
-        auth_fp += "zai:" + fingerprint_secret(key) + ";";
+    int fd_ = -1;
+};
 
-    return std::to_string(ctx.proxy_port) + "|" + std::to_string(ctx.backend_port) + "|" +
-        (vercel_enabled ? "1" : "0") + "|" + fingerprint_secret(vercel_api_key) + "|" +
-        ctx.active_config_path + "|" + ctx.backend_executable + "|" + join_args(ctx.backend_args) + "|" +
-        probe_config.health_path + "|" + std::to_string(probe_config.timeout_ms) + "|" +
-        (probe_config.require_version ? "1" : "0") + "|" + probe_config.version_header + "|" +
-        auth_fp;
-}
+// Must only be started from the daemon's main thread: the child gets SIGTERM
+// when the thread that forked it exits.
+class BackendProcess {
+public:
+    explicit BackendProcess(Logger& log) : log_(log) {}
+    ~BackendProcess() { stop(milliseconds(5000)); }
+    BackendProcess(const BackendProcess&) = delete;
+    BackendProcess& operator=(const BackendProcess&) = delete;
 
-bool Daemon::wait_for_backend_ready(pid_t pid, uint16_t backend_port, const BackendProbeConfig& probe_config, int timeout_ms, std::ostream& log) const {
-    constexpr int poll_ms = 100;
-    int elapsed = 0;
-
-    while (elapsed < timeout_ms) {
-        ProcessManager pm;
-        if (!pm.is_running(pid)) {
-            log << "backend exited during readiness wait\n";
+    bool start(const RuntimeContext& ctx, const BackendProbeConfig& probe, const Timings& timings,
+               const std::atomic<bool>& running, std::string& error) {
+        const auto port = static_cast<uint16_t>(ctx.backend_port);
+        if (loopback_port_accepts_connections(port)) {
+            error = "backend port " + std::to_string(port) +
+                    " is already in use, possibly by a backend left over from an earlier run; stop that process or change backend.port";
             return false;
         }
-        const auto probe = BackendProbe::probe_localhost(backend_port, probe_config);
-        if (probe.ok) {
-            log << "backend ready on 127.0.0.1:" << backend_port;
-            if (!probe.version.empty()) log << " version=" << probe.version;
-            log << "\n";
-            return true;
+
+        LaunchSpec spec;
+        spec.executable = ctx.backend_executable;
+        spec.args = ctx.backend_args;
+        spec.stdin_from_devnull = true;
+        spec.terminate_with_parent = true;
+        const pid_t pid = ProcessManager{}.launch(spec);
+        if (pid < 0) {
+            error = "cannot run backend " + ctx.backend_executable + ": " + std::strerror(errno);
+            return false;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
-        elapsed += poll_ms;
+        pid_ = pid;
+        started_at_ = Clock::now();
+        log_.info("started backend pid ", pid, ": ", ctx.backend_executable, " ", join_args(ctx.backend_args));
+
+        const auto deadline = started_at_ + milliseconds(timings.startup_timeout_ms);
+        BackendProbeResult last;
+        while (running.load()) {
+            if (const auto status = ProcessManager::try_reap(pid_)) {
+                pid_ = -1;
+                error = "backend exited during startup (" + ProcessManager::describe_exit(*status) + ")";
+                return false;
+            }
+            last = BackendProbe::probe_localhost(port, probe);
+            if (last.ok) {
+                log_.info("backend ready on 127.0.0.1:", port, last.version.empty() ? std::string() : " (version " + last.version + ")");
+                return true;
+            }
+            if (Clock::now() >= deadline) break;
+            std::this_thread::sleep_for(milliseconds(100));
+        }
+        stop(milliseconds(timings.backend_stop_grace_ms));
+        if (!running.load()) {
+            error = "stopped while waiting for the backend to start";
+            return false;
+        }
+        error = "backend did not pass its health check (" + probe.health_path + ") within " +
+                std::to_string(timings.startup_timeout_ms) + " ms: " +
+                (last.error.empty() ? "HTTP " + std::to_string(last.status_code) : last.error);
+        return false;
     }
 
-    const auto final_probe = BackendProbe::probe_localhost(backend_port, probe_config);
-    if (!final_probe.error.empty()) {
-        log << "backend probe failed: " << final_probe.error << "\n";
+    void stop(milliseconds grace) {
+        if (pid_ <= 0) return;
+        const pid_t pid = std::exchange(pid_, -1);
+        if (ProcessManager::stop_child(pid, grace)) {
+            log_.info("backend pid ", pid, " stopped");
+        } else {
+            log_.warn("backend pid ", pid, " ignored SIGTERM for ", grace.count(), " ms and was killed");
+        }
+    }
+
+    // Reaps the backend if it exited and describes how.
+    std::optional<std::string> poll_exit() {
+        if (pid_ <= 0) return std::nullopt;
+        const auto status = ProcessManager::try_reap(pid_);
+        if (!status) return std::nullopt;
+        const pid_t pid = std::exchange(pid_, -1);
+        last_uptime_ = std::chrono::duration_cast<milliseconds>(Clock::now() - started_at_);
+        return "backend pid " + std::to_string(pid) + " exited (" + ProcessManager::describe_exit(*status) + ")";
+    }
+
+    milliseconds last_uptime() const { return last_uptime_; }
+
+private:
+    Logger& log_;
+    pid_t pid_ = -1;
+    Clock::time_point started_at_{};
+    milliseconds last_uptime_{0};
+};
+
+} // namespace
+
+Daemon::Daemon(std::string self_path) : self_path_(std::move(self_path)) {}
+
+void Daemon::handle_signal(int signal) {
+    if (signal == SIGHUP) {
+        reload_requested_.store(true);
     } else {
-        log << "backend probe failed: status=" << final_probe.status_code << "\n";
+        running_.store(false);
     }
-    return false;
 }
 
-void Daemon::write_pid() const {
-    std::ofstream out(pid_file_path(), std::ios::trunc);
-    out << ::getpid() << "\n";
-}
+int Daemon::run_foreground() {
+    StartupNotifier notifier;
+    ensure_runtime_dirs();
+    Logger log(log_file_path());
+    const auto fail = [&](const std::string& message) {
+        log.error(message);
+        notifier.failed(message);
+        return 1;
+    };
 
-void Daemon::remove_pid() const {
-    std::error_code ec;
-    std::filesystem::remove(pid_file_path(), ec);
-}
+    PidFileLock pid_lock(pid_file_path());
+    pid_t holder = 0;
+    std::string error;
+    if (!pid_lock.acquire(holder, error)) {
+        return fail(holder > 0 ? error + " (pid " + std::to_string(holder) + ")" : error);
+    }
 
-void Daemon::handle_signal(int) {
-    running_.store(false);
-}
+    struct SignalScope {
+        explicit SignalScope(Daemon* daemon) {
+            g_daemon.store(daemon);
+            struct sigaction action{};
+            action.sa_handler = on_signal;
+            sigemptyset(&action.sa_mask);
+            for (const int sig : {SIGINT, SIGTERM, SIGHUP}) ::sigaction(sig, &action, nullptr);
+            std::signal(SIGPIPE, SIG_IGN);
+        }
+        ~SignalScope() { g_daemon.store(nullptr); }
+    } signal_scope(this);
 
-Daemon::file_time Daemon::safe_mtime(const std::filesystem::path& path) {
-    std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) return file_time{};
-    auto t = std::filesystem::last_write_time(path, ec);
-    return ec ? file_time{} : t;
-}
+    log.info("axproxy ", kVersion, " starting (pid ", ::getpid(), ")");
 
-bool Daemon::config_files_changed(const std::string& base_config, const std::optional<std::string>& user_config) const {
-    return safe_mtime(runtime_config_path()) != last_runtime_mtime_ ||
-           safe_mtime(auth_db_path()) != last_auth_mtime_ ||
-           safe_mtime(base_config) != last_base_mtime_ ||
-           (user_config.has_value() ? safe_mtime(*user_config) : file_time{}) != last_user_mtime_;
+    auto watched = watched_file_stamps();
+    RuntimeContext ctx;
+    if (!build_runtime_context(ctx, self_path_, error)) return fail("configuration error: " + error);
+    Timings timings = load_timings(ctx.config);
+    BackendProbeConfig probe = load_probe_config(ctx.config);
+
+    // Bind before starting the backend so a port conflict fails fast.
+    HttpProxyServer server(load_proxy_settings(ctx));
+    if (!server.listen(static_cast<uint16_t>(ctx.proxy_port), error)) return fail(error);
+
+    BackendProcess backend(log);
+    if (!backend.start(ctx, probe, timings, running_, error)) {
+        if (!running_.load()) {
+            log.info("stopped during startup");
+            return 0;
+        }
+        return fail(error);
+    }
+
+    std::atomic<bool> accepting{true};
+    std::thread server_thread([&server, &accepting] { server.run(accepting); });
+
+    log.info("proxy listening on 127.0.0.1:", ctx.proxy_port, ", backend on 127.0.0.1:", ctx.backend_port,
+             ", backend config ", ctx.active_config_path);
+    notifier.ready();
+
+    bool backend_down = false;
+    bool restart_pending = false;
+    int retry_delay_ms = 0;
+    Clock::time_point next_start_attempt{};
+
+    while (running_.load()) {
+        std::this_thread::sleep_for(milliseconds(250));
+
+        if (const auto exit = backend.poll_exit()) {
+            // Back off while the backend keeps crashing soon after starting.
+            retry_delay_ms = backend.last_uptime() < std::chrono::seconds(60)
+                ? std::clamp(retry_delay_ms * 2, 1000, kMaxRetryDelayMs)
+                : 1000;
+            log.error(*exit, "; restarting it in ", retry_delay_ms, " ms");
+            backend_down = true;
+            restart_pending = false;
+            next_start_attempt = Clock::now() + milliseconds(retry_delay_ms);
+        }
+
+        auto stamps = watched_file_stamps();
+        if (reload_requested_.exchange(false) || stamps != watched) {
+            watched = std::move(stamps);
+            RuntimeContext next;
+            if (!build_runtime_context(next, self_path_, error)) {
+                log.error("configuration reload failed; keeping the current configuration: ", error);
+            } else {
+                const bool restart_needed = next.backend_restart_key != ctx.backend_restart_key;
+                if (next.proxy_port != ctx.proxy_port) {
+                    if (server.listen(static_cast<uint16_t>(next.proxy_port), error)) {
+                        log.info("proxy now listening on 127.0.0.1:", next.proxy_port);
+                    } else {
+                        log.error(error, "; still listening on 127.0.0.1:", ctx.proxy_port);
+                        next.proxy_port = ctx.proxy_port;
+                    }
+                }
+                auto settings = load_proxy_settings(next);
+                if (restart_needed && !backend_down) {
+                    // Requests keep going to the running backend until it is replaced.
+                    settings.backend_port = static_cast<uint16_t>(ctx.backend_port);
+                    restart_pending = true;
+                }
+                server.update_settings(std::move(settings));
+                timings = load_timings(next.config);
+                probe = load_probe_config(next.config);
+                ctx = std::move(next);
+                log.info("configuration reloaded", restart_needed ? "; the backend needs a restart" : "");
+            }
+        }
+
+        if (restart_pending) {
+            restart_pending = false;
+            // New backend requests wait for the replacement instead of reaching the old backend.
+            server.pause_backend();
+            const auto deadline = Clock::now() + milliseconds(timings.restart_drain_ms);
+            while (running_.load() && server.backend_requests_in_flight() > 0 && Clock::now() < deadline) {
+                std::this_thread::sleep_for(milliseconds(100));
+            }
+            if (!running_.load()) break;
+            if (const int in_flight = server.backend_requests_in_flight(); in_flight > 0) {
+                log.warn(in_flight, " backend request(s) still running after ", timings.restart_drain_ms,
+                         " ms; restarting the backend anyway");
+            }
+            log.info("restarting the backend to apply the new configuration");
+            backend.stop(milliseconds(timings.backend_stop_grace_ms));
+            backend_down = true;
+            retry_delay_ms = 0;
+            next_start_attempt = Clock::now();
+        }
+
+        if (backend_down && Clock::now() >= next_start_attempt) {
+            if (backend.start(ctx, probe, timings, running_, error)) {
+                backend_down = false;
+                server.update_settings(load_proxy_settings(ctx));
+                server.resume_backend();
+            } else if (running_.load()) {
+                retry_delay_ms = std::clamp(retry_delay_ms * 2, 1000, kMaxRetryDelayMs);
+                log.error(error, "; retrying in ", retry_delay_ms, " ms");
+                next_start_attempt = Clock::now() + milliseconds(retry_delay_ms);
+            }
+        }
+    }
+
+    log.info("shutting down");
+    accepting.store(false);
+    server_thread.join();
+    if (const int aborted = server.drain(milliseconds(timings.shutdown_grace_ms)); aborted > 0) {
+        log.warn("aborted ", aborted, " request(s) still running after ", timings.shutdown_grace_ms, " ms");
+    }
+    backend.stop(milliseconds(timings.backend_stop_grace_ms));
+    log.info("axproxy stopped");
+    return 0;
 }
 
 } // namespace axproxy

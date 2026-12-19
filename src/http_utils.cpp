@@ -2,38 +2,88 @@
 #include "axproxy/string_utils.hpp"
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <cerrno>
+#include <netinet/in.h>
+#include <poll.h>
 #include <sstream>
 #include <sys/socket.h>
+#include <unistd.h>
 
 namespace axproxy {
 
-namespace {
-
 std::string reason_phrase(int status) {
     switch (status) {
+        case 100: return "Continue";
+        case 101: return "Switching Protocols";
         case 200: return "OK";
         case 201: return "Created";
+        case 202: return "Accepted";
         case 204: return "No Content";
+        case 206: return "Partial Content";
         case 301: return "Moved Permanently";
         case 302: return "Found";
+        case 303: return "See Other";
+        case 304: return "Not Modified";
+        case 307: return "Temporary Redirect";
+        case 308: return "Permanent Redirect";
         case 400: return "Bad Request";
         case 401: return "Unauthorized";
+        case 402: return "Payment Required";
         case 403: return "Forbidden";
         case 404: return "Not Found";
+        case 405: return "Method Not Allowed";
+        case 406: return "Not Acceptable";
+        case 408: return "Request Timeout";
+        case 409: return "Conflict";
+        case 410: return "Gone";
         case 411: return "Length Required";
+        case 413: return "Content Too Large";
+        case 415: return "Unsupported Media Type";
+        case 422: return "Unprocessable Content";
+        case 429: return "Too Many Requests";
+        case 431: return "Request Header Fields Too Large";
         case 500: return "Internal Server Error";
+        case 501: return "Not Implemented";
         case 502: return "Bad Gateway";
-        default: return "Unknown";
+        case 503: return "Service Unavailable";
+        case 504: return "Gateway Timeout";
+        default: break;
     }
+    if (status >= 100 && status < 200) return "Informational";
+    if (status >= 200 && status < 300) return "Success";
+    if (status >= 300 && status < 400) return "Redirection";
+    if (status >= 400 && status < 500) return "Client Error";
+    return "Server Error";
 }
 
-} // namespace
+bool is_hop_by_hop_header(std::string_view name) {
+    return name == "connection" || name == "keep-alive" || name == "proxy-connection" ||
+           name == "proxy-authenticate" || name == "proxy-authorization" || name == "te" ||
+           name == "trailer" || name == "transfer-encoding" || name == "upgrade";
+}
+
+bool loopback_port_accepts_connections(uint16_t port) {
+    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    const bool connected = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
+    ::close(fd);
+    return connected;
+}
+
+bool client_disconnected(int fd) {
+    pollfd p{fd, POLLRDHUP, 0};
+    return ::poll(&p, 1, 0) > 0 && (p.revents & (POLLRDHUP | POLLHUP | POLLERR)) != 0;
+}
 
 ssize_t send_all(int fd, const char* data, size_t len) {
     size_t sent = 0;
     while (sent < len) {
-        const ssize_t n = ::send(fd, data + sent, len - sent, 0);
+        const ssize_t n = ::send(fd, data + sent, len - sent, MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR) continue;
             return -1;
@@ -105,7 +155,7 @@ std::vector<std::pair<std::string, std::string>> parse_curl_response_headers(
         // Sanitize header values: strip embedded CR/LF to prevent response splitting
         value.erase(std::remove_if(value.begin(), value.end(), [](char c) { return c == '\r' || c == '\n'; }), value.end());
         const auto ln = lowercase(name);
-        if (ln == "content-length" || ln == "connection" || ln == "transfer-encoding") continue;
+        if (ln == "content-length" || is_hop_by_hop_header(ln)) continue;
         out.emplace_back(name, value);
     }
     return out;

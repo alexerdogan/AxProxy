@@ -14,7 +14,7 @@ struct BackendProbeConfig {
     std::string version_header{"x-cpa-version"};
 };
 
-BackendProbeConfig load_probe_config(ConfigStore& config);
+BackendProbeConfig load_probe_config(const ConfigStore& config);
 
 struct BackendProbeResult {
     bool ok{false};

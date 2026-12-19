@@ -1,8 +1,9 @@
 #include "axproxy/amp_forwarder.hpp"
+#include "axproxy/curl_relay.hpp"
 #include "axproxy/http_utils.hpp"
 #include "axproxy/string_utils.hpp"
 
-#include <curl/curl.h>
+#include <algorithm>
 #include <string>
 #include <vector>
 
@@ -29,43 +30,40 @@ std::string rewrite_amp_header_line(std::string line) {
 }
 } // namespace
 
-bool AmpForwarder::forward(int client_fd, const HttpRequest& request, const RewriteResult& rewritten) const {
-    CURL* curl = curl_easy_init();
-    if (!curl) return false;
+AmpForwarder::AmpForwarder(std::vector<std::string> local_api_keys, std::string amp_api_key, UpstreamTimeouts timeouts)
+    : local_api_keys_(std::move(local_api_keys)), amp_api_key_(std::move(amp_api_key)), timeouts_(timeouts) {}
 
-    std::string body;
-    std::vector<std::string> raw_headers;
-    struct curl_slist* hl = nullptr;
+bool AmpForwarder::is_local_key(const std::string& header_value) const {
+    std::string token = trim(header_value);
+    if (starts_with(lowercase(token), "bearer ")) token = trim(token.substr(7));
+    return !token.empty() && std::find(local_api_keys_.begin(), local_api_keys_.end(), token) != local_api_keys_.end();
+}
 
-    for (const auto& [k, v] : request.headers) {
-        const auto lower = lowercase(k);
-        if (lower == "host" || lower == "content-length" || lower == "connection" || lower == "transfer-encoding") continue;
-        hl = curl_slist_append(hl, (k + ": " + v).c_str());
+std::vector<std::string> AmpForwarder::build_upstream_headers(const HttpRequest& request) const {
+    std::vector<std::string> out;
+    bool has_authorization = false;
+    for (const auto& [name, value] : request.headers) {
+        const auto lower = lowercase(name);
+        if (lower == "host" || lower == "content-length" || lower == "expect" || is_hop_by_hop_header(lower)) continue;
+        if (lower == "authorization" || lower == "x-api-key") {
+            if (is_local_key(value)) continue;
+            if (lower == "authorization") has_authorization = true;
+        }
+        out.push_back(name + ": " + value);
     }
-    hl = curl_slist_append(hl, "Host: ampcode.com");
+    if (!amp_api_key_.empty() && !has_authorization) out.push_back("Authorization: Bearer " + amp_api_key_);
+    return out;
+}
 
-    const std::string url = "https://ampcode.com" + rewritten.path;
-    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-    curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, request.method.c_str());
-    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hl);
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, rewritten.body.c_str());
-    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(rewritten.body.size()));
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &body);
-    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, curl_header_cb);
-    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &raw_headers);
-
-    CURLcode rc = curl_easy_perform(curl);
-    long status = 0;
-    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    curl_slist_free_all(hl);
-    curl_easy_cleanup(curl);
-
-    if (rc != CURLE_OK) return false;
-
-    auto out_headers = parse_curl_response_headers(raw_headers, rewrite_amp_header_line);
-    auto response = build_http_response(static_cast<int>(status), out_headers, body);
-    return send_all(client_fd, response.data(), response.size()) >= 0;
+ForwardResult AmpForwarder::forward(int client_fd, const HttpRequest& request, const RewriteResult& rewritten) const {
+    CurlRelayRequest relay;
+    relay.method = request.method;
+    relay.url = "https://ampcode.com" + rewritten.path;
+    relay.headers = build_upstream_headers(request);
+    relay.body = rewritten.body;
+    relay.header_rewriter = rewrite_amp_header_line;
+    relay.timeouts = timeouts_;
+    return curl_relay(client_fd, relay);
 }
 
 } // namespace axproxy

@@ -9,7 +9,7 @@
 
 namespace axproxy {
 
-BackendProbeConfig load_probe_config(ConfigStore& config) {
+BackendProbeConfig load_probe_config(const ConfigStore& config) {
     BackendProbeConfig probe;
     probe.health_path = config.get("backend.health.path", "/healthz");
     if (probe.health_path.empty()) probe.health_path = "/healthz";

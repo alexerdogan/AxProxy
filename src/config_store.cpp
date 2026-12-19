@@ -1,9 +1,10 @@
 #include "axproxy/config_store.hpp"
 #include "axproxy/paths.hpp"
+#include "axproxy/string_utils.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
-#include <filesystem>
 #include <fstream>
 #include <vector>
 
@@ -47,9 +48,7 @@ bool ConfigStore::load() {
         if (idx == std::string::npos) {
             continue;
         }
-        auto key = line.substr(0, idx);
-        auto value = line.substr(idx + 1);
-        values_[key] = value;
+        values_[line.substr(0, idx)] = line.substr(idx + 1);
     }
 
     return true;
@@ -57,27 +56,32 @@ bool ConfigStore::load() {
 
 bool ConfigStore::save() const {
     ensure_runtime_dirs();
-    std::ofstream out(runtime_config_path(), std::ios::trunc);
-    if (!out.is_open()) {
-        return false;
-    }
 
     std::vector<std::string> keys;
     keys.reserve(values_.size());
     for (const auto& [k, _] : values_) keys.push_back(k);
     std::sort(keys.begin(), keys.end());
 
+    std::string content;
     for (const auto& k : keys) {
-        out << k << "=" << values_.at(k) << "\n";
+        content += k;
+        content += '=';
+        content += values_.at(k);
+        content += '\n';
     }
-
-    out.close();
-    ensure_private_file_permissions(runtime_config_path());
-    return true;
+    return write_file_atomic(runtime_config_path(), content);
 }
 
 void ConfigStore::set(const std::string& key, const std::string& value) {
     values_[key] = value;
+}
+
+bool ConfigStore::erase(const std::string& key) {
+    return values_.erase(key) > 0;
+}
+
+bool ConfigStore::has(const std::string& key) const {
+    return values_.find(key) != values_.end();
 }
 
 std::string ConfigStore::get(const std::string& key, const std::string& fallback) const {
@@ -86,6 +90,23 @@ std::string ConfigStore::get(const std::string& key, const std::string& fallback
         return fallback;
     }
     return it->second;
+}
+
+bool ConfigStore::get_bool(const std::string& key, bool fallback) const {
+    const auto value = lowercase(trim(get(key, "")));
+    if (value == "1" || value == "true" || value == "yes" || value == "on") return true;
+    if (value == "0" || value == "false" || value == "no" || value == "off") return false;
+    return fallback;
+}
+
+int ConfigStore::get_int(const std::string& key, int fallback, int min_value, int max_value) const {
+    const auto value = trim(get(key, ""));
+    if (value.empty()) return fallback;
+    int parsed = 0;
+    const auto* end = value.data() + value.size();
+    const auto [ptr, ec] = std::from_chars(value.data(), end, parsed);
+    if (ec != std::errc() || ptr != end || parsed < min_value || parsed > max_value) return fallback;
+    return parsed;
 }
 
 const std::unordered_map<std::string, std::string>& ConfigStore::all() const {

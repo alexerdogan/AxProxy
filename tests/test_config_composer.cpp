@@ -1,5 +1,7 @@
 #include "axproxy/config_composer.hpp"
+#include "test_support.hpp"
 
+#include <sys/stat.h>
 #include <yaml-cpp/yaml.h>
 
 #include <exception>
@@ -258,16 +260,119 @@ void test_invalid_yaml_is_rejected(const fs::path& tmp) {
     expect(read_file(merged) == "previous: content\n", "merged config overwritten after a parse failure");
 }
 
+void test_dry_run_inspection_and_restart_settings(const fs::path& tmp) {
+    const fs::path base = tmp / "restart-base.yaml";
+    const fs::path merged = tmp / "restart-merged.yaml";
+    const Strings reserved = {"claude", "codex", "gemini", "github-copilot", "antigravity", "qwen", "zai"};
+    const auto run = [&](bool write) {
+        return axproxy::ConfigComposer::compose_runtime_config(
+            base.string(), std::nullopt, reserved, {}, {}, {"local-key"}, {}, {}, true, "zai", 8318, merged.string(), write);
+    };
+
+    write_file(base, "host: '127.0.0.1'\nauth-dir: '~/.cli-proxy-api'\ndebug: false\n");
+    const auto dry = run(false);
+    expect(dry.ok, "dry run failed: " + dry.error);
+    expect(!fs::exists(merged), "dry run wrote the merged config");
+    const auto inspection = axproxy::ConfigComposer::inspect_config_text(dry.content);
+    expect(inspection.parsed, "merged content does not parse: " + inspection.error);
+    expect(inspection.port == 8318, "inspected port wrong");
+    expect(inspection.api_keys == Strings{"local-key"}, "inspected api-keys wrong");
+    expect(inspection.auth_dir == std::optional<std::string>("~/.cli-proxy-api"), "inspected auth-dir wrong");
+
+    const auto written = run(true);
+    expect(written.ok && read_file(merged) == written.content && written.content == dry.content,
+           "written merged config differs from the dry run");
+    expect(written.backend_restart_settings == dry.backend_restart_settings, "restart settings differ between runs");
+
+    // Identical output leaves the file alone, so the backend's watcher sees no change.
+    struct stat before{};
+    struct stat after{};
+    ::stat(merged.c_str(), &before);
+    run(true);
+    ::stat(merged.c_str(), &after);
+    expect(before.st_ino == after.st_ino && before.st_mtim.tv_sec == after.st_mtim.tv_sec &&
+           before.st_mtim.tv_nsec == after.st_mtim.tv_nsec, "identical merged config was rewritten");
+
+    // Settings the backend reloads by itself keep the restart settings unchanged...
+    write_file(base, "host: '127.0.0.1'\nauth-dir: '~/.cli-proxy-api'\ndebug: true\n");
+    const auto reloadable = run(true);
+    expect(reloadable.content != written.content, "debug change not rendered");
+    expect(reloadable.backend_restart_settings == written.backend_restart_settings, "debug change marked as needing a restart");
+
+    // ...while settings it reads only at startup change them.
+    write_file(base, "host: '0.0.0.0'\nauth-dir: '~/.cli-proxy-api'\ndebug: true\n");
+    expect(run(true).backend_restart_settings != written.backend_restart_settings, "host change not marked as needing a restart");
+    write_file(base, "host: '127.0.0.1'\nauth-dir: '~/other'\ndebug: true\n");
+    expect(run(true).backend_restart_settings != written.backend_restart_settings, "auth-dir change not marked as needing a restart");
+
+    const auto broken = axproxy::ConfigComposer::inspect_config_text("port: [unclosed\n");
+    expect(!broken.parsed && !broken.error.empty(), "invalid YAML inspected as valid");
+    expect(!axproxy::ConfigComposer::inspect_config((tmp / "does-not-exist.yaml").string()).parsed, "missing file inspected as valid");
+}
+
+void test_backend_server_id_is_kept(const fs::path& tmp) {
+    const fs::path base = tmp / "id-base.yaml";
+    const fs::path merged = tmp / "id-merged.yaml";
+    const Strings reserved = {"claude", "codex", "gemini", "github-copilot", "antigravity", "qwen", "zai"};
+    const auto run = [&](bool write) {
+        return axproxy::ConfigComposer::compose_runtime_config(
+            base.string(), std::nullopt, reserved, {}, {}, {"local-key"}, {}, {}, true, "zai", 8318, merged.string(), write);
+    };
+    const std::string id = "726a8eaf-2e7f-438d-a05e-e259bf1990f4";
+
+    write_file(base, "host: '127.0.0.1'\ndebug: false\n");
+    expect(run(true).ok, "first compose failed");
+    // What the backend does on startup.
+    write_file(merged, read_file(merged) + "server:\n  server-id: " + id + "\n");
+    const std::string backend_file = read_file(merged);
+
+    const auto dry = run(false);
+    expect(dry.ok && axproxy::ConfigComposer::same_config(dry.content, backend_file),
+           "composed config does not match the file the backend extended");
+    expect(YAML::Load(dry.content)["server"]["server-id"].as<std::string>() == id, "server-id not carried over");
+
+    struct stat before{};
+    struct stat after{};
+    ::stat(merged.c_str(), &before);
+    run(true);
+    ::stat(merged.c_str(), &after);
+    expect(read_file(merged) == backend_file && before.st_ino == after.st_ino &&
+           before.st_mtim.tv_nsec == after.st_mtim.tv_nsec, "unchanged config rewritten over the backend's file");
+
+    write_file(base, "host: '127.0.0.1'\ndebug: true\n");
+    expect(run(true).ok, "compose after a change failed");
+    const auto changed = YAML::LoadFile(merged.string());
+    expect(changed["debug"].as<bool>(), "change not written");
+    expect(changed["server"]["server-id"].as<std::string>() == id, "server-id lost when the config changed");
+
+    write_file(base, "host: '127.0.0.1'\nserver:\n  server-id: configured-id\n  other: 1\n");
+    expect(run(true).ok, "compose with a configured server-id failed");
+    const auto configured = YAML::LoadFile(merged.string());
+    expect(configured["server"]["server-id"].as<std::string>() == "configured-id", "configured server-id overridden");
+    expect(configured["server"]["other"].as<int>() == 1, "server section lost its other settings");
+}
+
+void test_same_config(const fs::path&) {
+    using axproxy::ConfigComposer;
+    expect(ConfigComposer::same_config("a: 1\nb: [x, y]\n", "b:\n  - x\n  - y\na: 1\n"), "key order or style counted as a difference");
+    expect(!ConfigComposer::same_config("port: 600\n", "port: '600'\n"), "quoting ignored");
+    expect(!ConfigComposer::same_config("a: 1\n", "a: 1\nb: 2\n"), "extra key ignored");
+    expect(!ConfigComposer::same_config("a: [x, y]\n", "a: [y, x]\n"), "sequence order ignored");
+    expect(!ConfigComposer::same_config("a: 1\n", "a: [unclosed\n"), "invalid YAML compared as equal");
+}
 } // namespace
 
 int main() {
-    const fs::path tmp = fs::temp_directory_path() / "axproxy_config_composer_test";
-    fs::create_directories(tmp);
+    axproxy::test::TempHome home;
+    const fs::path tmp = home.path();
 
     const std::vector<std::pair<const char*, std::function<void(const fs::path&)>>> tests = {
         {"overlay_and_managed_sections", test_overlay_and_managed_sections},
         {"nested_sections_pass_through", test_nested_sections_pass_through},
         {"invalid_yaml_is_rejected", test_invalid_yaml_is_rejected},
+        {"dry_run_inspection_and_restart_settings", test_dry_run_inspection_and_restart_settings},
+        {"backend_server_id_is_kept", test_backend_server_id_is_kept},
+        {"same_config", test_same_config},
     };
     for (const auto& [name, test] : tests) {
         try {

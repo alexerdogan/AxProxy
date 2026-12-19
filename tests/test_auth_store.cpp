@@ -1,14 +1,14 @@
 #include "axproxy/auth_store.hpp"
 #include "axproxy/paths.hpp"
+#include "test_support.hpp"
 
 #include <filesystem>
 #include <iostream>
+#include <sys/stat.h>
 
 int main() {
     using namespace axproxy;
-
-    std::filesystem::remove(auth_db_path());
-    std::filesystem::remove(auth_cursor_path());
+    axproxy::test::TempHome home;
 
     AuthStore store;
     store.load();
@@ -18,6 +18,11 @@ int main() {
     store.upsert(AuthAccount{"claude", "a3", "t3", true});
     if (!store.save()) {
         std::cerr << "save failed\n";
+        return 1;
+    }
+    struct stat st{};
+    if (::stat(auth_db_path().c_str(), &st) != 0 || (st.st_mode & 0777) != 0600) {
+        std::cerr << "auth.db is not private (0600)\n";
         return 1;
     }
 
