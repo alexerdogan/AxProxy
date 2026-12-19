@@ -264,6 +264,13 @@ int Daemon::run_foreground() {
 
     log.info("axproxy ", kVersion, " starting (pid ", ::getpid(), ")");
 
+    // A first start saves a generated proxy.local_api_key. Doing that before the
+    // files are stamped keeps the daemon's own write from looking like a change.
+    {
+        ConfigStore config;
+        config.load();
+        if (!ensure_local_api_key(config, error)) return fail("configuration error: " + error);
+    }
     auto watched = watched_file_stamps();
     RuntimeContext ctx;
     if (!build_runtime_context(ctx, self_path_, error)) return fail("configuration error: " + error);

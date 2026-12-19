@@ -101,22 +101,28 @@ void load_runtime_context(RuntimeContext& ctx, const std::string& self_path) {
     }
 }
 
+bool ensure_local_api_key(ConfigStore& config, std::string& error) {
+    if (!trim(config.get("proxy.local_api_key", "")).empty()) return true;
+    auto key = ConfigStore::generate_local_api_key();
+    if (key.empty()) {
+        error = "cannot generate proxy.local_api_key: /dev/urandom is unreadable";
+        return false;
+    }
+    config.set("proxy.local_api_key", key);
+    if (!config.save()) {
+        error = "cannot save " + runtime_config_path().string();
+        return false;
+    }
+    return true;
+}
+
 bool build_runtime_context(RuntimeContext& ctx, const std::string& self_path, std::string& error,
                            const RuntimeContextOptions& options) {
     load_runtime_context(ctx, self_path);
 
     if (ctx.local_client_api_keys.empty() && options.persist_generated_key) {
-        auto key = ConfigStore::generate_local_api_key();
-        if (key.empty()) {
-            error = "cannot generate proxy.local_api_key: /dev/urandom is unreadable";
-            return false;
-        }
-        ctx.config.set("proxy.local_api_key", key);
-        if (!ctx.config.save()) {
-            error = "cannot save " + runtime_config_path().string();
-            return false;
-        }
-        ctx.local_client_api_keys.push_back(std::move(key));
+        if (!ensure_local_api_key(ctx.config, error)) return false;
+        ctx.local_client_api_keys.push_back(trim(ctx.config.get("proxy.local_api_key", "")));
     }
 
     const auto paths = resolve_config_paths(ctx.config);

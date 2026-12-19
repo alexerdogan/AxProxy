@@ -48,6 +48,8 @@ struct RuntimeContextOptions {
 
 // Reads runtime.conf and auth.db without composing or writing anything.
 void load_runtime_context(RuntimeContext& ctx, const std::string& self_path);
+// Generates proxy.local_api_key and saves runtime.conf when the key is missing.
+bool ensure_local_api_key(ConfigStore& config, std::string& error);
 bool build_runtime_context(RuntimeContext& ctx, const std::string& self_path, std::string& error,
                            const RuntimeContextOptions& options = {});
 

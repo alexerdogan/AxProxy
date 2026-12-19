@@ -123,6 +123,9 @@ grep -q "proxy listening on 127.0.0.1:${PROXY_PORT}" "${LOG}" || fail "readiness
 KEY="$(ax config get proxy.local_api_key)"
 [[ "${KEY}" == axp_* ]] || fail "no local key generated"
 [[ "$(stat -c %a "${HOME}/.config/axproxy/merged-config.yaml")" == 600 ]] || fail "merged config is not private"
+# Later steps count reloads, so the daemon's own startup writes must not cause one.
+sleep 0.6
+[[ "$(log_count "configuration reloaded")" == 0 ]] || fail "the daemon reloaded without a configuration change"
 
 echo "[2] a second daemon is refused"
 if out="$(ax start 2>&1)"; then fail "second start succeeded"; fi
