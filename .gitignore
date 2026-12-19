@@ -1,1 +1,12 @@
-build/
+# Build trees
+/build/
+/build-*/
+/build.*/
+/cmake-build-*/
+
+# Local backend configuration; it holds real API keys
+/config.yaml
+
+# Editor and tool state
+/.cache/
+/compile_commands.json
