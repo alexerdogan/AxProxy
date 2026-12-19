@@ -307,7 +307,7 @@ void HttpProxyServer::serve(int client_fd, Shared& shared) {
         }
     }
 
-    const auto rewritten = ThinkingProxyLogic::rewrite_request(
+    const auto rewritten = RequestRewriter::rewrite_request(
         request.method, request.path, request.body, state->settings.vercel, state->settings.rewrite);
 
     struct BackendScope {

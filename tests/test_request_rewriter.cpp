@@ -1,4 +1,4 @@
-#include "axproxy/thinking_proxy_logic.hpp"
+#include "axproxy/request_rewriter.hpp"
 #include "test_support.hpp"
 
 #include <exception>
@@ -18,13 +18,13 @@ nlohmann::json parse(const std::string& body) {
 }
 
 RewriteResult post(const std::string& path, const std::string& body, const RewriteOptions& options = {}) {
-    return ThinkingProxyLogic::rewrite_request("POST", path, body, kVercelOff, options);
+    return RequestRewriter::rewrite_request("POST", path, body, kVercelOff, options);
 }
 
 void test_routing() {
     // Every path goes to the backend unchanged.
     for (const std::string path : {"/auth/cli-login?foo=1", "/provider/test", "/dashboard", "/v1beta/models", "/"}) {
-        const auto r = ThinkingProxyLogic::rewrite_request("GET", path, "", kVercelOff);
+        const auto r = RequestRewriter::rewrite_request("GET", path, "", kVercelOff);
         CHECK(r.target == ForwardTarget::Backend);
         CHECK(r.path == path);
     }
@@ -36,11 +36,11 @@ void test_routing() {
     CHECK(post("/api/v1/messages", aliased).body == aliased);
 
     const VercelGatewayConfig vercel{true, "k"};
-    auto r = ThinkingProxyLogic::rewrite_request("POST", "/v1/messages", R"({"model":"claude-sonnet-4-6","messages":[]})", vercel);
+    auto r = RequestRewriter::rewrite_request("POST", "/v1/messages", R"({"model":"claude-sonnet-4-6","messages":[]})", vercel);
     CHECK(r.target == ForwardTarget::Vercel);
     CHECK(r.path == "/v1/messages");
 
-    r = ThinkingProxyLogic::rewrite_request("POST", "/v1/messages", R"({"model":"ghcp-son-46","messages":[]})", vercel);
+    r = RequestRewriter::rewrite_request("POST", "/v1/messages", R"({"model":"ghcp-son-46","messages":[]})", vercel);
     CHECK(r.matched_alias);
     CHECK(r.target == ForwardTarget::Backend);
     CHECK(parse(r.body)["model"] == "claude-sonnet-4.6");
@@ -132,5 +132,5 @@ int main() {
         std::cerr << "unexpected exception: " << e.what() << "\n";
         return 1;
     }
-    return axproxy::test::finish("test_thinking_proxy_logic");
+    return axproxy::test::finish("test_request_rewriter");
 }

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "axproxy/http_request_parser.hpp"
-#include "axproxy/thinking_proxy_logic.hpp"
+#include "axproxy/request_rewriter.hpp"
 
 namespace axproxy {
 

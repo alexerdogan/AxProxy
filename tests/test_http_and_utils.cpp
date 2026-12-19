@@ -2,8 +2,8 @@
 #include "axproxy/http_utils.hpp"
 #include "axproxy/model_alias_mapper.hpp"
 #include "axproxy/proxy_settings.hpp"
+#include "axproxy/request_rewriter.hpp"
 #include "axproxy/string_utils.hpp"
-#include "axproxy/thinking_proxy_logic.hpp"
 #include "axproxy/thinking_transformer.hpp"
 #include "axproxy/vercel_forwarder.hpp"
 #include "test_support.hpp"
@@ -38,7 +38,7 @@ void test_string_utils() {
 
 void test_backend_routing_keeps_body() {
     nlohmann::json j = {{"model", "claude-sonnet-4"}, {"messages", nlohmann::json::array()}};
-    const auto result = axproxy::ThinkingProxyLogic::rewrite_request("POST", "/v1/messages", j.dump(), {});
+    const auto result = axproxy::RequestRewriter::rewrite_request("POST", "/v1/messages", j.dump(), {});
     CHECK(result.target == axproxy::ForwardTarget::Backend);
     CHECK(result.body == j.dump());
 }
@@ -88,7 +88,7 @@ void test_is_claude_model_json() {
 void test_vercel_routing() {
     const axproxy::VercelGatewayConfig vercel{true, "test-key"};
     const nlohmann::json body = {{"model", "claude-sonnet-4"}, {"messages", nlohmann::json::array()}};
-    auto result = axproxy::ThinkingProxyLogic::rewrite_request("POST", "/v1/messages", body.dump(), vercel);
+    auto result = axproxy::RequestRewriter::rewrite_request("POST", "/v1/messages", body.dump(), vercel);
     CHECK(result.target == axproxy::ForwardTarget::Vercel);
     CHECK(result.path == "/v1/messages");
 }

@@ -1,4 +1,4 @@
-#include "axproxy/thinking_proxy_logic.hpp"
+#include "axproxy/request_rewriter.hpp"
 
 #include "axproxy/model_alias_mapper.hpp"
 #include "axproxy/string_utils.hpp"
@@ -8,7 +8,7 @@
 
 namespace axproxy {
 
-RewriteResult ThinkingProxyLogic::rewrite_request(
+RewriteResult RequestRewriter::rewrite_request(
     const std::string& method,
     const std::string& path,
     const std::string& body,

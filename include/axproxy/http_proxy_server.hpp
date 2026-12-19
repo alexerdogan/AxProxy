@@ -1,8 +1,8 @@
 #pragma once
 
 #include "axproxy/forwarder.hpp"
+#include "axproxy/request_rewriter.hpp"
 #include "axproxy/rewrite_options.hpp"
-#include "axproxy/thinking_proxy_logic.hpp"
 
 #include <atomic>
 #include <chrono>

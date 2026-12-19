@@ -27,7 +27,7 @@ struct RewriteResult {
     bool matched_alias = false;
 };
 
-class ThinkingProxyLogic {
+class RequestRewriter {
 public:
     static RewriteResult rewrite_request(
         const std::string& method,

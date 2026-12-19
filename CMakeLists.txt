@@ -34,7 +34,7 @@ add_library(axproxy_core STATIC
     src/backend_probe.cpp
     src/model_alias_mapper.cpp
     src/thinking_transformer.cpp
-    src/thinking_proxy_logic.cpp
+    src/request_rewriter.cpp
     src/http_utils.cpp
     src/http_request_parser.cpp
     src/curl_relay.cpp
@@ -68,7 +68,7 @@ enable_testing()
 set(AXPROXY_UNIT_TESTS
     test_config_store
     test_auth_store
-    test_thinking_proxy_logic
+    test_request_rewriter
     test_config_composer
     test_config_composer_validation
     test_auth_command_runner
