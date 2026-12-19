@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Release
+            cmake_args: -DCMAKE_BUILD_TYPE=Release
+          - name: Debug with ASan and UBSan
+            cmake_args: -DCMAKE_BUILD_TYPE=Debug -DENABLE_SANITIZERS=ON
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake curl libcurl4-openssl-dev libyaml-cpp-dev python3 shellcheck
+
+      - name: Configure
+        run: cmake -S . -B build -DAXPROXY_WERROR=ON ${{ matrix.cmake_args }}
+
+      - name: Build
+        run: cmake --build build -j "$(nproc)"
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -j "$(nproc)"
+
+      - name: Check shell scripts
+        run: shellcheck scripts/*.sh tests/*.sh
